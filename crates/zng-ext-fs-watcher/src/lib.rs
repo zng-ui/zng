@@ -27,7 +27,7 @@ use std::{
     any::Any,
     fmt, fs,
     io::{self, Write as _},
-    ops,
+    ops::{self, DerefMut},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -1111,9 +1111,10 @@ impl WatchDir {
 
 /// Represents an open read-only file provided by [`WATCHER.read`].
 ///
-/// This type is a thin wrapper around the [`std::fs::File`] with some convenience parsing methods.
+/// This type is a thin wrapper around the [`std::fs::File`] with some convenience parsing methods and [`buf`].
 ///
 /// [`WATCHER.read`]: WATCHER::read
+/// [`buf`]: Self::buf
 #[derive(Debug)]
 pub struct WatchFile(fs::File);
 impl WatchFile {
@@ -1154,7 +1155,7 @@ impl WatchFile {
     where
         O: serde::de::DeserializeOwned,
     {
-        serde_json::from_reader(io::BufReader::new(&mut self.0))
+        serde_json::from_reader(self.buf(0))
     }
 
     /// Deserialize the file contents as TOML.
@@ -1164,7 +1165,7 @@ impl WatchFile {
         O: serde::de::DeserializeOwned,
     {
         use std::io::Read;
-        let mut buf = io::BufReader::new(&mut self.0);
+        let mut buf = self.buf(0);
 
         let mut toml_str = String::new();
         buf.read_to_string(&mut toml_str)?;
@@ -1178,7 +1179,7 @@ impl WatchFile {
     where
         O: serde::de::DeserializeOwned,
     {
-        ron::de::from_reader(io::BufReader::new(&mut self.0))
+        ron::de::from_reader(self.buf(0))
     }
 
     /// Deserialize the file content as YAML.
@@ -1187,15 +1188,37 @@ impl WatchFile {
     where
         O: serde::de::DeserializeOwned,
     {
-        serde_saphyr::from_reader(io::BufReader::new(&mut self.0))
+        serde_saphyr::from_reader(self.buf(0))
     }
 
-    /// Read file and parse it.
+    /// Read file to string and parse it.
     pub fn parse<O: std::str::FromStr>(&mut self) -> Result<O, WatchFileParseError<O::Err>> {
-        use std::io::Read;
-        let mut s = String::new();
-        self.0.read_to_string(&mut s)?;
+        let s = self.string()?;
         O::from_str(&s).map_err(WatchFileParseError::Parse)
+    }
+
+    /// Create a new `BufReader<&mut File>` with the specified buffer capacity.
+    ///
+    /// Reading directly from the file at small and repeated increments can be very inefficient, a buf reader
+    /// helps mitigate this by reading ahead to fill `capacity` buffer, reducing system calls.
+    ///
+    /// Capacity `0` means a default capacity of 64KiB.
+    pub fn buf(&mut self, capacity: usize) -> std::io::BufReader<&'_ mut std::fs::File> {
+        std::io::BufReader::with_capacity(if capacity == 0 { 64 * 1024 } else { capacity }, &mut self.0)
+    }
+
+    /// Unwrap file.
+    pub fn into_file(self) -> std::fs::File {
+        self.0
+    }
+
+    /// Move file to a new `BufReader<File>` with the specified buffer capacity.
+    ///
+    /// This is an owned version of [`buf`].
+    ///
+    /// [`buf`]: Self::buf
+    pub fn into_buf(self, capacity: usize) -> std::io::BufReader<std::fs::File> {
+        std::io::BufReader::with_capacity(if capacity == 0 { 64 * 1024 } else { capacity }, self.0)
     }
 }
 impl ops::Deref for WatchFile {
@@ -1208,6 +1231,11 @@ impl ops::Deref for WatchFile {
 impl ops::DerefMut for WatchFile {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.0
+    }
+}
+impl From<WatchFile> for std::fs::File {
+    fn from(f: WatchFile) -> Self {
+        f.0
     }
 }
 
@@ -1321,6 +1349,16 @@ impl WriteFile {
         })
     }
 
+    /// Create a new `BufWriter<&mut File>` with the specified buffer capacity.
+    ///
+    /// Writing directly from the file at small and repeated increments can be very inefficient, a buf writer
+    /// helps mitigate this by collecting writes until a `capacity` buffer is filled, reducing system calls.
+    ///
+    /// Capacity `0` means a default capacity of 64KiB.
+    pub fn buf(&mut self, capacity: usize) -> std::io::BufWriter<&mut std::fs::File> {
+        std::io::BufWriter::with_capacity(if capacity == 0 { 64 * 1024 } else { capacity }, self.deref_mut())
+    }
+
     /// Write the text string.
     pub fn write_text(&mut self, txt: &str) -> io::Result<()> {
         self.write_all(txt.as_bytes())
@@ -1331,7 +1369,7 @@ impl WriteFile {
     /// If `pretty` is `true` the JSON is formatted for human reading.
     #[cfg(feature = "json")]
     pub fn write_json<O: serde::Serialize>(&mut self, value: &O, pretty: bool) -> io::Result<()> {
-        let mut buf = io::BufWriter::new(ops::DerefMut::deref_mut(self));
+        let mut buf = self.buf(0);
         if pretty {
             serde_json::to_writer_pretty(&mut buf, value)?;
         } else {
@@ -1360,7 +1398,7 @@ impl WriteFile {
     /// If `pretty` is `true` the RON if formatted for human reading using the default pretty config.
     #[cfg(feature = "ron")]
     pub fn write_ron<O: serde::Serialize>(&mut self, value: &O, pretty: bool) -> io::Result<()> {
-        let buf = io::BufWriter::new(ops::DerefMut::deref_mut(self));
+        let buf = self.buf(0);
         struct Ffs<'a> {
             w: io::BufWriter<&'a mut fs::File>,
         }
@@ -1381,7 +1419,7 @@ impl WriteFile {
     /// Serialize and write.
     #[cfg(feature = "yaml")]
     pub fn write_yaml<O: serde::Serialize>(&mut self, value: &O) -> io::Result<()> {
-        let mut buf = io::BufWriter::new(ops::DerefMut::deref_mut(self));
+        let mut buf = self.buf(0);
         serde_saphyr::to_io_writer(&mut buf, value).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         buf.flush()
     }

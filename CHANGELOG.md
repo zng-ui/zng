@@ -4,6 +4,8 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+* Add `WatchFile::{buf, into_buf, into_file}` and implement conversions.
+* Add `WriteFile::buf`.
 
 ## 0.26.0
 
