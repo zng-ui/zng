@@ -4,6 +4,9 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+
+## 0.26.1
+
 * Fix border/fill not updating when corner radius or shape updates.
 
 * Add `zng::widget::corner_shape`.
