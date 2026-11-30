@@ -4,6 +4,9 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+
+## 0.26.1
+
 * Add `zng::widget::corner_shape`.
     - `BORDER.corner_shape`, `zng_app::widget::border::CORNER_SHAPE_VAR`.
     - Implemented clipping in `clip_to_bounds` and `fill_node` based properties like `background*`.

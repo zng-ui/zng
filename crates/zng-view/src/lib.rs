@@ -11,8 +11,8 @@
 //!
 //! ```toml
 //! [dependencies]
-//! zng = "0.26.0"
-//! zng-view = "0.21.0"
+//! zng = "0.26.1"
+//! zng-view = "0.21.1"
 //! ```
 //!
 //! Then call `zng::env::init` before any other code in `main` to setup a view-process that uses
