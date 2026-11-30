@@ -21,7 +21,7 @@ use zng_app::{
 use zng_app_context::{ContextLocal, LocalContext};
 use zng_layout::{
     context::LAYOUT,
-    unit::{PxConstraints2d, PxCornerRadius, PxPoint, PxRect, PxSideOffsets, PxSize, PxVector, SideOffsets},
+    unit::{CornerShape, PxConstraints2d, PxCornerRadius, PxPoint, PxRect, PxSideOffsets, PxSize, PxVector, SideOffsets},
 };
 use zng_state_map::{StateId, StateMapRef, StateValue};
 use zng_var::*;
@@ -1289,7 +1289,12 @@ pub fn fill_node(content: impl IntoUiNode) -> UiNode {
                 frame.push_clips(
                     |c| {
                         if clip_corners != PxCornerRadius::zero() {
-                            c.push_clip_rounded_rect(bounds, clip_corners, false, false);
+                            let shape = BORDER.corner_shape();
+                            if shape == CornerShape::ROUND {
+                                c.push_clip_rounded_rect(bounds, clip_corners, false, false);
+                            } else {
+                                c.push_clip_shaped_rect(bounds, clip_corners, shape, false, false);
+                            }
                         } else {
                             c.push_clip_rect(bounds, false, false);
                         }

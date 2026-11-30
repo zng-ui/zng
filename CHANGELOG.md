@@ -4,8 +4,15 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
-* Add `WatchFile::{buf, into_buf, into_file}` and implement conversions.
-* Add `WriteFile::buf`.
+* Add `zng::widget::corner_shape`.
+    - `BORDER.corner_shape`, `zng_app::widget::border::CORNER_SHAPE_VAR`.
+    - Implemented clipping in `clip_to_bounds` and `fill_node` based properties like `background*`.
+    - Implemented hit-testing, added `FrameBuilder::push_clip_shaped_rect`.
+    - Added `zng::layout::Superellipse`.
+
+* Add buffer IO helpers for `WATCHER` types.
+    - Added `WatchFile::{buf, into_buf, into_file}` and implement conversions.
+    - Added `WriteFile::buf`.
 
 ## 0.26.0
 

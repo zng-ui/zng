@@ -522,7 +522,30 @@ fn display_item_to_webrender(
                 wr::ComplexClipRegion::new(
                     clip_rect.to_wr(),
                     corners.to_wr(),
-                    euclid::SideOffsets2D::zero(), // !! TODO insets for  what?
+                    euclid::SideOffsets2D::zero(),
+                    if *clip_out { wr::ClipMode::ClipOut } else { wr::ClipMode::Clip },
+                ),
+            );
+            sc.push_clip(clip_id);
+        }
+        DisplayItem::PushClipShapedRect {
+            clip_rect,
+            corners,
+            shape,
+            clip_out,
+        } => {
+            let mut corners = corners.to_wr();
+            corners.shape_top_left = shape.top_left.0;
+            corners.shape_top_right = shape.top_right.0;
+            corners.shape_bottom_right = shape.bottom_right.0;
+            corners.shape_bottom_left = shape.bottom_left.0;
+
+            let clip_id = wr_list.define_clip_rounded_rect(
+                sc.spatial_id(),
+                wr::ComplexClipRegion::new(
+                    clip_rect.to_wr(),
+                    corners,
+                    euclid::SideOffsets2D::zero(),
                     if *clip_out { wr::ClipMode::ClipOut } else { wr::ClipMode::Clip },
                 ),
             );

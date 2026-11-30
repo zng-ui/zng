@@ -1,4 +1,4 @@
-use zng_app::widget::border::{BORDER, BORDER_ALIGN_VAR, BORDER_OVER_VAR, CORNER_RADIUS_FIT_VAR, CORNER_RADIUS_VAR};
+use zng_app::widget::border::{BORDER, BORDER_ALIGN_VAR, BORDER_OVER_VAR, CORNER_RADIUS_FIT_VAR, CORNER_RADIUS_VAR, CORNER_SHAPE_VAR};
 use zng_layout::unit::CornerShape;
 
 use crate::prelude::*;
@@ -7,8 +7,11 @@ use crate::prelude::*;
 ///
 /// The [`Default`] value is calculated to fit inside the parent widget corner curve, see [`corner_radius_fit`] for more details.
 ///
+/// The shape (curvature) is round by default, this can be configured using [`corner_shape`].
+///
 /// [`Default`]: zng_layout::unit::Length::Default
 /// [`corner_radius_fit`]: fn@corner_radius_fit
+/// [`corner_shape`]: fn@corner_shape
 #[property(CONTEXT, default(CORNER_RADIUS_VAR))]
 pub fn corner_radius(child: impl IntoUiNode, radius: impl IntoVar<CornerRadius>) -> UiNode {
     let child = match_node(child, move |child, op| {
@@ -32,6 +35,18 @@ pub fn corner_radius(child: impl IntoUiNode, radius: impl IntoVar<CornerRadius>)
 #[property(CONTEXT, default(CORNER_RADIUS_FIT_VAR))]
 pub fn corner_radius_fit(child: impl IntoUiNode, fit: impl IntoVar<CornerRadiusFit>) -> UiNode {
     with_context_var(child, CORNER_RADIUS_FIT_VAR, fit)
+}
+
+/// Corner shape of widget and inner widgets.
+///
+/// Defines the shape (curvature) of the four corners when [`corner_radius`] is greater than zero.
+///
+/// This property sets the [`CORNER_SHAPE_VAR`].
+///
+/// [`corner_radius`]: fn@corner_radius
+#[property(CONTEXT, default(CORNER_SHAPE_VAR))]
+pub fn corner_shape(child: impl IntoUiNode, shape: impl IntoVar<CornerShape>) -> UiNode {
+    with_context_var(child, CORNER_SHAPE_VAR, shape)
 }
 
 /// Position of a widget borders in relation to the widget fill.
@@ -234,8 +249,7 @@ pub fn border(child: impl IntoUiNode, widths: impl IntoVar<SideOffsets>, sides: 
             UiNodeOp::Render { frame } => {
                 let (rect, offsets) = BORDER.border_layout();
                 if !rect.size.is_empty() {
-                    // TODO(CornerShape)
-                    frame.push_border(rect, offsets, sides.get(), corners, CornerShape::ROUND);
+                    frame.push_border(rect, offsets, sides.get(), corners, BORDER.corner_shape());
                 }
             }
             _ => {}

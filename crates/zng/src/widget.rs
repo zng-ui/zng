@@ -51,11 +51,11 @@ pub use zng_app::render::RepeatMode;
 
 pub use zng_wgt::{
     EDITORS, EditorRequestArgs, IS_MOBILE_VAR, OnNodeOpArgs, WeakWidgetFn, Wgt, WidgetFn, auto_hide, border, border_align, border_over,
-    clip_to_bounds, corner_radius, corner_radius_fit, enabled, hit_test_mode, inline, interactive, is_collapsed, is_disabled, is_enabled,
-    is_hidden, is_hit_testable, is_inited, is_mobile, is_visible, modal, modal_included, modal_includes, on_blocked, on_blocked_changed,
-    on_collapsed, on_deinit, on_disabled, on_enabled, on_enabled_changed, on_hidden, on_info_init, on_init, on_interactivity_changed,
-    on_node_op, on_pre_deinit, on_pre_init, on_pre_node_op, on_pre_update, on_transform_changed, on_unblocked, on_update,
-    on_vis_enabled_changed, on_visibility_changed, on_visible, parallel, visibility, wgt_fn, z_index,
+    clip_to_bounds, corner_radius, corner_radius_fit, corner_shape, enabled, hit_test_mode, inline, interactive, is_collapsed, is_disabled,
+    is_enabled, is_hidden, is_hit_testable, is_inited, is_mobile, is_visible, modal, modal_included, modal_includes, on_blocked,
+    on_blocked_changed, on_collapsed, on_deinit, on_disabled, on_enabled, on_enabled_changed, on_hidden, on_info_init, on_init,
+    on_interactivity_changed, on_node_op, on_pre_deinit, on_pre_init, on_pre_node_op, on_pre_update, on_transform_changed, on_unblocked,
+    on_update, on_vis_enabled_changed, on_visibility_changed, on_visible, parallel, visibility, wgt_fn, z_index,
 };
 
 #[cfg(feature = "image")]
