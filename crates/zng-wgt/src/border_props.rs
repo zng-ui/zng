@@ -237,7 +237,10 @@ pub fn border(child: impl IntoUiNode, widths: impl IntoVar<SideOffsets>, sides: 
         widths,
         match_node_leaf(move |op| match op {
             UiNodeOp::Init => {
-                WIDGET.sub_var_render(&sides);
+                WIDGET
+                    .sub_var_render(&sides)
+                    .sub_var_layout(&CORNER_RADIUS_VAR)
+                    .sub_var_render(&CORNER_SHAPE_VAR);
             }
             UiNodeOp::Measure { desired_size, .. } => {
                 *desired_size = LAYOUT.constraints().fill_size();

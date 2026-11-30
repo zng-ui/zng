@@ -1270,6 +1270,7 @@ pub enum AnchorSize {
     InnerBorder,
 }
 
+// TODO(breaking) add `corner_shape`.
 /// Defines what properties the layered widget takes from the anchor widget.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AnchorMode {
