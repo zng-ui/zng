@@ -714,7 +714,7 @@ impl BORDER {
 
     /// Gets the corner shape for the border at the current context.
     ///
-    /// Gets the current context [`CORNER_SHAPE_VAR`].
+    /// This value is influenced by [`CORNER_SHAPE_VAR`].
     pub fn corner_shape(&self) -> CornerShape {
         CORNER_SHAPE_VAR.get()
     }

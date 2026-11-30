@@ -12,7 +12,7 @@ use zng_app::{
     update::WidgetUpdates,
     widget::{
         VarLayout, WIDGET,
-        border::{BORDER, BORDER_ALIGN_VAR, BORDER_OVER_VAR},
+        border::{BORDER, BORDER_ALIGN_VAR, BORDER_OVER_VAR, CORNER_RADIUS_VAR, CORNER_SHAPE_VAR},
         info::{Interactivity, WIDGET_TREE_CHANGED_EVENT},
         node::*,
     },
@@ -1235,7 +1235,10 @@ pub fn fill_node(content: impl IntoUiNode) -> UiNode {
 
     match_node(content, move |child, op| match op {
         UiNodeOp::Init => {
-            WIDGET.sub_var_layout(&BORDER_ALIGN_VAR);
+            WIDGET
+                .sub_var_layout(&BORDER_ALIGN_VAR)
+                .sub_var_layout(&CORNER_RADIUS_VAR)
+                .sub_var_render(&CORNER_SHAPE_VAR);
             define_frame = false;
             offset = PxVector::zero();
         }

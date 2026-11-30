@@ -4,8 +4,10 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+* Fix border/fill not updating when corner radius or shape updates.
+
 * Add `zng::widget::corner_shape`.
-    - `BORDER.corner_shape`, `zng_app::widget::border::CORNER_SHAPE_VAR`.
+    - Added `BORDER.corner_shape`, `zng_app::widget::border::CORNER_SHAPE_VAR`.
     - Implemented clipping in `clip_to_bounds` and `fill_node` based properties like `background*`.
     - Implemented hit-testing, added `FrameBuilder::push_clip_shaped_rect`.
     - Added `zng::layout::Superellipse`.
