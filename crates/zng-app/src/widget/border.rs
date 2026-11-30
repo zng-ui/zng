@@ -643,6 +643,9 @@ context_var! {
 
     /// Corner radius fit.
     pub static CORNER_RADIUS_FIT_VAR: CornerRadiusFit = CornerRadiusFit::default();
+
+    /// Corner shape.
+    pub static CORNER_SHAPE_VAR: CornerShape = CornerShape::default();
 }
 
 /// Coordinates nested borders and corner-radius.
@@ -707,6 +710,13 @@ impl BORDER {
     /// Gets the corner radius for the outside of the outer border of the current widget.
     pub fn outer_radius(&self) -> PxCornerRadius {
         BORDER_DATA.get().corner_radius
+    }
+
+    /// Gets the corner shape for the border at the current context.
+    ///
+    /// Gets the current context [`CORNER_SHAPE_VAR`].
+    pub fn corner_shape(&self) -> CornerShape {
+        CORNER_SHAPE_VAR.get()
     }
 
     /// Gets the bounds and corner radius for the widget fill content.

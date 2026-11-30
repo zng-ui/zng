@@ -206,6 +206,21 @@ impl DisplayListBuilder {
         });
     }
 
+    /// Push a rectangular clip with shaped corners that will affect all pushed items until a paired call to [`pop_clip`].
+    ///
+    /// If `clip_out` is `true` only pixels outside the rounded rect are visible.
+    ///
+    /// [`pop_clip`]: Self::pop_clip
+    pub fn push_clip_shaped_rect(&mut self, clip_rect: PxRect, corners: PxCornerRadius, shape: CornerShape, clip_out: bool) {
+        self.clip_len += 1;
+        self.list.push(DisplayItem::PushClipShapedRect {
+            clip_rect,
+            corners,
+            shape,
+            clip_out,
+        })
+    }
+
     /// Pop a clip previously pushed by a call to [`push_clip_rect`]. Items pushed after this call are not
     /// clipped.
     ///
@@ -817,6 +832,12 @@ pub enum DisplayItem {
     PushClipRoundedRect {
         clip_rect: PxRect,
         corners: PxCornerRadius,
+        clip_out: bool,
+    },
+    PushClipShapedRect {
+        clip_rect: PxRect,
+        corners: PxCornerRadius,
+        shape: CornerShape,
         clip_out: bool,
     },
     PopClip,

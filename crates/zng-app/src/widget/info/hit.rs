@@ -1,6 +1,6 @@
 use std::sync::{Arc, atomic::AtomicUsize};
 
-use zng_layout::unit::{PxBox, PxCornerRadius, PxPoint, PxSize, PxTransform, PxVector};
+use zng_layout::unit::{CornerShape, PxBox, PxCornerRadius, PxPoint, PxSize, PxTransform, PxVector, Superellipse};
 use zng_view_api::display_list::{FrameValue, FrameValueUpdate};
 
 use crate::widget::WidgetId;
@@ -41,6 +41,22 @@ impl HitTestClips {
             ensure_no_corner_overlap(&mut radii, clip_rect.size());
             self.items
                 .push(HitTestItem::Clip(HitTestPrimitive::RoundedRect(clip_rect, radii), clip_out));
+        }
+    }
+
+    pub fn push_clip_shaped_rect(&mut self, clip_rect: PxBox, mut radii: PxCornerRadius, shape: CornerShape, clip_out: bool) {
+        if radii == PxCornerRadius::zero() || shape == CornerShape::SQUARE {
+            self.push_clip_rect(clip_rect, clip_out);
+        } else {
+            ensure_no_corner_overlap(&mut radii, clip_rect.size());
+
+            if shape == CornerShape::ROUND {
+                self.items
+                    .push(HitTestItem::Clip(HitTestPrimitive::RoundedRect(clip_rect, radii), clip_out));
+            } else {
+                self.items
+                    .push(HitTestItem::Clip(HitTestPrimitive::ShapedRect(clip_rect, radii, shape), clip_out));
+            }
         }
     }
 
@@ -308,6 +324,7 @@ pub enum RelativeHitZ {
 enum HitTestPrimitive {
     Rect(PxBox),
     RoundedRect(PxBox, PxCornerRadius),
+    ShapedRect(PxBox, PxCornerRadius, CornerShape),
     Ellipse(PxPoint, PxSize),
 }
 impl HitTestPrimitive {
@@ -316,6 +333,7 @@ impl HitTestPrimitive {
             HitTestPrimitive::Rect(r) => r.contains(point),
             HitTestPrimitive::RoundedRect(rect, radii) => rounded_rect_contains(rect, radii, point),
             HitTestPrimitive::Ellipse(center, radii) => ellipse_contains(*radii, *center, point),
+            HitTestPrimitive::ShapedRect(rect, radii, shape) => shaped_rect_contains(rect, radii, *shape, point),
         }
     }
 }
@@ -358,12 +376,19 @@ fn rounded_rect_contains(rect: &PxBox, radii: &PxCornerRadius, point: PxPoint) -
 
     let bottom_left = PxPoint::new(rect.min.x, rect.max.y);
     let bottom_left_center = bottom_left + PxVector::new(radii.bottom_left.width, -radii.bottom_left.height);
-    !(bottom_left_center.x > point.x && bottom_left_center.y < point.y && !ellipse_contains(radii.bottom_left, bottom_left_center, point))
-}
+    if bottom_left_center.x > point.x && bottom_left_center.y < point.y && !ellipse_contains(radii.bottom_left, bottom_left_center, point) {
+        return false;
+    }
 
+    // not in any corner area
+    true
+}
 fn ellipse_contains(radii: PxSize, center: PxPoint, point: PxPoint) -> bool {
     let h = center.x.0 as f64;
     let k = center.y.0 as f64;
+    if h <= 0.0 || k <= 0.0 {
+        return true;
+    }
 
     let a = radii.width.0 as f64;
     let b = radii.height.0 as f64;
@@ -374,6 +399,121 @@ fn ellipse_contains(radii: PxSize, center: PxPoint, point: PxPoint) -> bool {
     let p = ((x - h).powi(2) / a.powi(2)) + ((y - k).powi(2) / b.powi(2));
 
     p <= 1.0
+}
+
+fn shaped_rect_contains(rect: &PxBox, radii: &PxCornerRadius, shape: CornerShape, point: PxPoint) -> bool {
+    if !rect.contains(point) {
+        return false;
+    }
+
+    let top_left_center = rect.min + radii.top_left.to_vector();
+    if top_left_center.x > point.x
+        && top_left_center.y > point.y
+        && !shaped_corner_contains(radii.top_left, top_left_center, shape.top_left, point)
+    {
+        return false;
+    }
+
+    let bottom_right_center = rect.max - radii.bottom_right.to_vector();
+    if bottom_right_center.x < point.x
+        && bottom_right_center.y < point.y
+        && !shaped_corner_contains(radii.bottom_right, bottom_right_center, shape.bottom_right, point)
+    {
+        return false;
+    }
+
+    let top_right = PxPoint::new(rect.max.x, rect.min.y);
+    let top_right_center = top_right + PxVector::new(-radii.top_right.width, radii.top_right.height);
+    if top_right_center.x < point.x
+        && top_right_center.y > point.y
+        && !shaped_corner_contains(radii.top_right, top_right_center, shape.top_right, point)
+    {
+        return false;
+    }
+
+    let bottom_left = PxPoint::new(rect.min.x, rect.max.y);
+    let bottom_left_center = bottom_left + PxVector::new(radii.bottom_left.width, -radii.bottom_left.height);
+    if bottom_left_center.x > point.x
+        && bottom_left_center.y < point.y
+        && !shaped_corner_contains(radii.bottom_left, bottom_left_center, shape.bottom_left, point)
+    {
+        return false;
+    }
+
+    // not in any corner area
+    true
+}
+fn shaped_corner_contains(radius: PxSize, center: PxPoint, shape: Superellipse, point: PxPoint) -> bool {
+    let a = radius.width.0 as f64;
+    let b = radius.height.0 as f64;
+
+    if a <= 0.0 || b <= 0.0 {
+        return true;
+    }
+
+    let n = shape.0;
+    if n.is_nan() {
+        return true;
+    }
+
+    if n.is_infinite() {
+        if n.is_sign_positive() {
+            // SQUARE
+            return true;
+        }
+        // NOTCH
+        let u = (((point.x.0 - center.x.0) as f64).abs() / a).min(1.0);
+        let v = (((point.y.0 - center.y.0) as f64).abs() / b).min(1.0);
+        return u <= 0.0 || v <= 0.0;
+    }
+
+    let u = (((point.x.0 - center.x.0) as f64).abs() / a).min(1.0);
+    let v = (((point.y.0 - center.y.0) as f64).abs() / b).min(1.0);
+
+    if n == 1.0 {
+        // ROUND
+        return u * u + v * v <= 1.0;
+    }
+
+    if n == 0.0 {
+        // BEVEL
+        return u + v <= 1.0;
+    }
+
+    if n == 2.0 {
+        // SQUIRCLE (p = 2^2 = 4)
+        let u2 = u * u;
+        let v2 = v * v;
+        return u2 * u2 + v2 * v2 <= 1.0;
+    }
+
+    if n == -1.0 {
+        // SCOOP (q = 2^1 = 2)
+        let du = 1.0 - u;
+        let dv = 1.0 - v;
+        return du * du + dv * dv >= 1.0;
+    }
+
+    if n > 0.0 {
+        if n.fract() == 0.0 && n < 31.0 {
+            let p = (1_u32 << (n as u32)) as i32;
+            u.powi(p) + v.powi(p) <= 1.0
+        } else {
+            let p = 2.0_f64.powf(n as f64);
+            u.powf(p) + v.powf(p) <= 1.0
+        }
+    } else {
+        let du = 1.0 - u;
+        let dv = 1.0 - v;
+        let abs_n = (-n) as f64;
+        if abs_n.fract() == 0.0 && abs_n < 31.0 {
+            let q = (1_u32 << (abs_n as u32)) as i32;
+            du.powi(q) + dv.powi(q) >= 1.0
+        } else {
+            let q = 2.0_f64.powf(abs_n);
+            du.powf(q) + dv.powf(q) >= 1.0
+        }
+    }
 }
 
 // matches Webrender's implementation of the CSS spec:

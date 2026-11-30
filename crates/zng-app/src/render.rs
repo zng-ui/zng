@@ -2110,6 +2110,34 @@ impl ClipBuilder<'_> {
             self.hit_test_count += 1;
         }
     }
+
+    /// Push the `clip_rect` with `corners` with custom `shape`.
+    ///
+    /// If `clip_out` is `true` only pixels outside the rounded rect are visible. If `hit_test` is `true` the hit-test shapes
+    /// rendered inside `render` are also clipped.
+    ///
+    /// Note that hit-test will be generated if `hit_test` or [`auto_hit_test`] is `true`.
+    ///
+    /// [`auto_hit_test`]: FrameBuilder::auto_hit_test
+    pub fn push_clip_shaped_rect(
+        &mut self,
+        clip_rect: PxRect,
+        corners: PxCornerRadius,
+        shape: CornerShape,
+        clip_out: bool,
+        hit_test: bool,
+    ) {
+        if self.builder.visible {
+            self.builder.display_list.push_clip_shaped_rect(clip_rect, corners, shape, clip_out);
+            self.render_count += 1;
+        }
+        if hit_test || self.builder.auto_hit_test {
+            self.builder
+                .hit_clips
+                .push_clip_shaped_rect(clip_rect.to_box2d(), corners, shape, clip_out);
+            self.hit_test_count += 1;
+        }
+    }
 }
 
 /// Builder for a chain of hit-test clips.

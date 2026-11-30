@@ -40,7 +40,12 @@ pub fn clip_to_bounds(child: impl IntoUiNode, clip: impl IntoVar<bool>) -> UiNod
                         let bounds = PxRect::from_size(wgt_bounds.inner_size());
 
                         if corners != PxCornerRadius::zero() {
-                            c.push_clip_rounded_rect(bounds, corners, false, true);
+                            let shape = BORDER.corner_shape();
+                            if shape == CornerShape::ROUND {
+                                c.push_clip_rounded_rect(bounds, corners, false, true);
+                            } else {
+                                c.push_clip_shaped_rect(bounds, corners, shape, false, true);
+                            }
                         } else {
                             c.push_clip_rect(bounds, false, true);
                         }

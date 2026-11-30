@@ -222,8 +222,7 @@ pub fn foreground_highlight(
         }
         UiNodeOp::Render { frame } => {
             child.render(frame);
-            // TODO(CornerShape)
-            frame.push_border(render_bounds, render_widths, sides.get(), render_radius, CornerShape::ROUND);
+            frame.push_border(render_bounds, render_widths, sides.get(), render_radius, BORDER.corner_shape());
         }
         _ => {}
     })
