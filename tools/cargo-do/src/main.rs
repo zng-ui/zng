@@ -760,6 +760,9 @@ fn test(mut args: Vec<&str>) {
         let prev = minor - 1;
         let dir = std::env::temp_dir().join("zng-do-test-published");
         std::fs::create_dir_all(&dir).unwrap();
+        // avoid mixing with zng workspace, temp dir is in target due to `util::init_local_temp`
+        std::fs::write(dir.join("Cargo.toml"), "[workspace]\nresolver = \"3\"\n").unwrap();
+
         std::env::set_current_dir(dir).unwrap();
         cmd("cargo", &["new", "--bin", "test-prev"], &[]);
         std::env::set_current_dir("test-prev").unwrap();
