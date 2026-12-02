@@ -172,6 +172,13 @@ impl SfxClient {
             Err(SfxError::NotFound(Txt::from_str(name)))
         }
     }
+
+    /// Create an entry reader without requesting it from the server.
+    ///
+    /// The entry is requested on the first read, in case of error the [`SfxError`] is converted to [`io::Error`].
+    pub fn read_deferred(&self, name: impl Into<Txt>) -> SfxReadBlocking {
+        SfxReadBlocking(SfxReadBlockingImpl::Deferred(self.clone(), name.into()))
+    }
 }
 #[cfg(feature = "test_util")]
 mod test_util {
@@ -255,18 +262,27 @@ pub struct SfxDataInfo {
 pub struct SfxReadBlocking(SfxReadBlockingImpl);
 enum SfxReadBlockingImpl {
     Default(DefaultSfxReadBlocking),
+    Deferred(SfxClient, Txt),
     #[cfg(feature = "test_util")]
     Test(std::io::Cursor<&'static [u8]>),
 }
 impl SfxReadBlocking {
     /// Length not yet read.
     ///
-    /// Is `None` if the exact length is not known.
+    /// Is `None` if the exact length is not known or deferred read did not start yet.
     pub fn exact_len(&self) -> Option<u64> {
         match &self.0 {
             SfxReadBlockingImpl::Default(b) => b.exact_len,
+            SfxReadBlockingImpl::Deferred(_, _) => None,
             #[cfg(feature = "test_util")]
             SfxReadBlockingImpl::Test(c) => Some(c.get_ref().len() as u64 - c.position()),
+        }
+    }
+
+    /// Convert to [`SfxRead`] that reads the rest of the data.
+    pub fn into_async(self) -> SfxRead {
+        SfxRead {
+            inner: zng_task::io::Unblock::new(self),
         }
     }
 }
@@ -314,34 +330,49 @@ impl io::Read for DefaultSfxReadBlocking {
         }
     }
 }
+impl SfxReadBlocking {
+    fn begin_deferred(&mut self) -> io::Result<()> {
+        if let SfxReadBlockingImpl::Deferred(sfx, name) = &self.0 {
+            let entry = sfx.read_blocking(name)?;
+            *self = entry;
+        }
+        Ok(())
+    }
+}
 impl io::Read for SfxReadBlocking {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.begin_deferred()?;
         match &mut self.0 {
             SfxReadBlockingImpl::Default(r) => r.read(buf),
+            SfxReadBlockingImpl::Deferred(_, _) => unreachable!(),
             #[cfg(feature = "test_util")]
             SfxReadBlockingImpl::Test(c) => c.read(buf),
         }
     }
 
     fn read_to_end(&mut self, buf: &mut Vec<u8>) -> io::Result<usize> {
+        self.begin_deferred()?;
         if let Some(l) = self.exact_len() {
             let l = l.min(usize::MAX as u64) as usize;
             buf.try_reserve(l)?;
         }
         match &mut self.0 {
             SfxReadBlockingImpl::Default(r) => r.read_to_end(buf),
+            SfxReadBlockingImpl::Deferred(_, _) => unreachable!(),
             #[cfg(feature = "test_util")]
             SfxReadBlockingImpl::Test(c) => c.read_to_end(buf),
         }
     }
 
     fn read_to_string(&mut self, buf: &mut String) -> io::Result<usize> {
+        self.begin_deferred()?;
         if let Some(l) = self.exact_len() {
             let l = l.min(usize::MAX as u64) as usize;
             buf.try_reserve(l)?;
         }
         match &mut self.0 {
             SfxReadBlockingImpl::Default(r) => r.read_to_string(buf),
+            SfxReadBlockingImpl::Deferred(_, _) => unreachable!(),
             #[cfg(feature = "test_util")]
             SfxReadBlockingImpl::Test(c) => c.read_to_string(buf),
         }
@@ -371,7 +402,7 @@ impl SfxRead {
         self.inner.get_mut().await.exact_len()
     }
 
-    /// Convert to [`SfxReadBlocking`] that reads the rest of the API.
+    /// Convert to [`SfxReadBlocking`] that reads the rest of the data.
     pub async fn into_blocking(self) -> SfxReadBlocking {
         self.inner.into_inner().await
     }
@@ -409,6 +440,18 @@ impl From<std::env::VarError> for SfxError {
 impl From<io::Error> for SfxError {
     fn from(e: io::Error) -> Self {
         Self::Io(e)
+    }
+}
+impl From<SfxError> for io::Error {
+    fn from(e: SfxError) -> Self {
+        match e {
+            SfxError::Var(e) => match e {
+                std::env::VarError::NotPresent => io::Error::new(io::ErrorKind::NotFound, "SFX_ARGS not set"),
+                std::env::VarError::NotUnicode(_) => io::Error::new(io::ErrorKind::InvalidData, "SFX_ARGS not valid utf-8"),
+            },
+            SfxError::Io(e) => e,
+            SfxError::NotFound(name) => io::Error::new(io::ErrorKind::NotFound, format!("sfx entry {name:?} not found")),
+        }
     }
 }
 impl fmt::Display for SfxError {
