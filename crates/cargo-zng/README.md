@@ -496,7 +496,7 @@ Tools are configured using environment variables:
 * `ZR_WORKSPACE_DIR` — Cargo workspace that contains the source dir. This is also the working dir (`current_dir`) set for the tool.
 * `ZR_REQUEST` — Request file that called the tool.
 * `ZR_REQUEST_DD` — Parent dir of the request file.
-* `ZR_TARGET` — Target file implied by the request file name. That is, the request filename without `.zr-{tool}` and in the equivalent target subdirectory.
+* `ZR_TARGET` — Target file implied by the request file name. That is, the request filename without `'{tool}` and in the equivalent target subdirectory.
 * `ZR_TARGET_DD` — Parent dir of the target file.
 * `ZR_HELP` — Print help text for `cargo zng res --tools`. If this is set the other vars will not be set.
 * `ZR_VERBOSE` — Print extra output. No value means not verbose, any value indicates verbose, currently `"v"` is used.
