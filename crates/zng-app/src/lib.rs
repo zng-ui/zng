@@ -754,33 +754,15 @@ pub fn print_tracing_filter(level: &tracing::Level, metadata: &tracing::Metadata
     } else if metadata.level() == &tracing::Level::WARN && level < &tracing::Level::DEBUG {
         // suppress webrender warnings:
         //
-        if metadata.target().ends_with("webrender::device::gl") {
+        if metadata.target().ends_with("zng_webrender::device::upload") {
             // Suppress "Cropping texture upload Box2D((0, 0), (0, 1)) to None"
             // This happens when an empty frame is rendered.
-            if metadata.line() == Some(4652) {
+            if metadata.line() == Some(430) {
                 return false;
             }
-            // Suppress Missing optimized shader source for {name}
-            // Webrender does not generate optimized alternates for every shader,
-            // for example "gpu_cache_update" is used by every app and is not optimized,
-            // when an optimized shader is not found the unoptimized fallback is used
-            if metadata.line() == Some(689) {
-                return false;
-            }
+        } else if metadata.target().ends_with("webrender::device::gl") {
             // Suppress "Warnings detected on shader:"
-            // The shaders run fine on Firefox
-            if metadata.line() == Some(2143) {
-                return false;
-            }
-        }
-
-        // suppress font-kit warnings:
-        //
-        if metadata.target() == "font_kit::loaders::freetype" {
-            // Suppress "$fn(): found invalid platform ID $n"
-            // This does not look fully implemented and generates a lot of warns
-            // with the default Ubuntu font set all with valid platform IDs.
-            if metadata.line() == Some(734) {
+            if metadata.line().is_none() {
                 return false;
             }
         }
