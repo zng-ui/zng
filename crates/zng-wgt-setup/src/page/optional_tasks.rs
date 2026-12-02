@@ -2,6 +2,7 @@ use zng_ext_l10n::l10n;
 use zng_var::MergeVarBuilder;
 use zng_wgt::{margin, prelude::*};
 use zng_wgt_container::Container;
+use zng_wgt_grid::Grid;
 use zng_wgt_scroll::{Scroll, ScrollMode};
 use zng_wgt_stack::{Stack, StackDirection};
 use zng_wgt_text::Text;
@@ -40,6 +41,11 @@ pub struct OptionalTasksPage {
     /// Groups are presented as a check box header that can enable or disable all child
     /// items at the same time.
     pub groups: Vec<OptionalTaskGroup>,
+
+    /// Optionally split tasks/groups into columns.
+    ///
+    /// Default is `0`, single list.
+    pub columns: usize,
 }
 /// Common task pages.
 ///
@@ -54,6 +60,7 @@ impl OptionalTasksPage {
             message: const_var("generic".into()),
             tasks: vec![],
             groups: vec![],
+            columns: 1,
         }
     }
 
@@ -65,6 +72,7 @@ impl OptionalTasksPage {
             message: const_var("associate_files".into()),
             tasks: vec![],
             groups: vec![],
+            columns: 1,
         }
     }
 
@@ -80,6 +88,7 @@ impl OptionalTasksPage {
             message: const_var("".into()),
             tasks: vec![],
             groups: vec![],
+            columns: 1,
         }
     }
 }
@@ -234,35 +243,54 @@ impl OptionalTasksPage {
         }
 
         let message = self.message;
+        let columns_len = self.columns.max(1);
         let mut pg = Page::new(
             self.title,
             self.info,
             wgt_fn!(|_| {
-                let items = Stack! {
-                    direction = StackDirection::top_to_bottom();
-                    spacing = 8;
-                    zng_wgt_toggle::style_fn = zng_wgt_style::style_fn!(|_| zng_wgt_toggle::CheckStyle!());
-                    children =
-                        items
-                            .iter()
-                            .map(|it| match it {
-                                Item::Task(name, enabled) => Toggle! {
-                                    child = Text!(name.clone());
-                                    checked = enabled.clone();
-                                },
-                                Item::GroupHeader(name, enabled) => Toggle! {
-                                    child = Text!(name.clone());
-                                    checked_opt = enabled.clone();
-                                },
-                                Item::GroupTask(name, enabled) => Toggle! {
-                                    child = Text!(name.clone());
-                                    checked = enabled.clone();
-                                    margin = (10, 0);
-                                },
-                                Item::GroupReserved => unreachable!(),
-                            })
-                            .collect::<UiVec>(),
-                    ;
+                fn col_stack(items: &[Item], col: usize) -> UiNode {
+                    Stack! {
+                        zng_wgt_grid::cell::column = col;
+                        direction = StackDirection::top_to_bottom();
+                        spacing = 15;
+                        zng_wgt_toggle::style_fn = zng_wgt_style::style_fn!(|_| zng_wgt_toggle::CheckStyle!());
+                        children =
+                            items
+                                .iter()
+                                .map(|it| match it {
+                                    Item::Task(name, enabled) => Toggle! {
+                                        child = Text!(name.clone());
+                                        checked = enabled.clone();
+                                    },
+                                    Item::GroupHeader(name, enabled) => Toggle! {
+                                        child = Text!(name.clone());
+                                        checked_opt = enabled.clone();
+                                    },
+                                    Item::GroupTask(name, enabled) => Toggle! {
+                                        child = Text!(name.clone());
+                                        checked = enabled.clone();
+                                        margin = (10, 0);
+                                    },
+                                    Item::GroupReserved => unreachable!(),
+                                })
+                                .collect::<UiVec>(),
+                        ;
+                    }
+                }
+
+                let items = if columns_len == 1 {
+                    col_stack(&items, 0)
+                } else {
+                    Grid! {
+                        cells =
+                            items
+                                .chunks(items.len().div_ceil(columns_len).max(1))
+                                .enumerate()
+                                .map(|(i, s)| col_stack(s, i))
+                                .collect::<UiVec>(),
+                        ;
+                        columns = (0..columns_len).map(|_| zng_wgt_grid::column::Column!(1.lft()));
+                    }
                 };
                 Container! {
                     child_top = Text! {

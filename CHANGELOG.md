@@ -4,6 +4,7 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+* Add `OptionalTasksPage::columns` to split larger lists of tasks.
 
 ## 0.26.1
 

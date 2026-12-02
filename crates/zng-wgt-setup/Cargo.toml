@@ -35,5 +35,6 @@ zng-wgt-filter = { path = "../zng-wgt-filter", version = "0.16.1", default-featu
 zng-wgt-input = { path = "../zng-wgt-input", version = "0.16.1", default-features = false }
 zng-var = { path = "../zng-var", version = "0.17.0", default-features = false }
 zng-wgt-style = { path = "../zng-wgt-style", version = "0.17.1", default-features = false }
+zng-wgt-grid = { path = "../zng-wgt-grid", version = "0.17.1", default-features = false }
 
 tracing = { version = "0.1", default-features = false, features = ["std"] }
