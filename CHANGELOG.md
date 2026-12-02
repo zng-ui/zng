@@ -4,6 +4,8 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+* Add `SfxClient::read_deferred`.
+* Add `SfxRead::into_blocking`.
 * Add `OptionalTasksPage::columns` to split larger lists of tasks.
 
 ## 0.26.1
