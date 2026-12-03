@@ -232,6 +232,11 @@ pub struct CreateShortcutConfig {
 }
 impl CreateShortcutConfig {
     /// New with minimal required config.
+    ///
+    /// See [`link_file`] and [`target_file`] for more details.
+    ///
+    /// [`link_file`]: Self::link_file
+    /// [`target_file`]: Self::target_file
     pub fn new(link_file: PathBuf, target_file: PathBuf) -> Self {
         Self {
             link_file,
@@ -242,6 +247,35 @@ impl CreateShortcutConfig {
             name: Txt::default(),
             icon: PathBuf::new(),
         }
+    }
+
+    /// New desktop link.
+    ///
+    /// If `link_name` is empty uses the [`zng::env::About::app`] value. The name must not have an extension suffix.
+    ///
+    /// Returns `None` if a desktop directory cannot be retrieved from the system.
+    ///
+    /// # Desktop Dir
+    ///
+    /// Uses the [`directories`] crate to retrieve the desktop dir.
+    ///
+    /// |Platform | Value                | Example                    |
+    /// | ------- | -------------------- | -------------------------- |
+    /// | Linux   | `XDG_DESKTOP_DIR`    | /home/alice/Desktop/App    |
+    /// | macOS   | `$HOME`/Desktop      | /Users/Alice/Desktop/App   |
+    /// | Windows | `{FOLDERID_Desktop}` | C:\Users\Alice\Desktop\App |
+    ///
+    /// [`zng::env::About::app`]: zng_env::About::app
+    /// [`directories`]: https://docs.rs/directories/latest/directories/struct.UserDirs.html#method.desktop_dir
+    pub fn new_desktop(link_name: impl Into<Txt>, target_file: PathBuf) -> Option<Self> {
+        Self::new_desktop_impl(link_name.into(), target_file)
+    }
+    fn new_desktop_impl(link_name: Txt, target_file: PathBuf) -> Option<Self> {
+        let link_file =
+            directories::UserDirs::new()?
+                .desktop_dir()?
+                .join(if link_name.is_empty() { &zng_env::about().app } else { &link_name });
+        Some(Self::new(link_file, target_file))
     }
 }
 
