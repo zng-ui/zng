@@ -4,6 +4,7 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+* `UninstallConfig::save` now uses non destructive transaction.
 * Add `CreateShortcutConfig::new_desktop`.
 * Add `SfxClient::read_deferred`.
 * Add `SfxRead::into_blocking`.
