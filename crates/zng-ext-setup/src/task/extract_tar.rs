@@ -408,13 +408,18 @@ impl super::SetupTask for ExtractTar {
 const TEMP_STATE: &str = ".zng-setup-ExtractTar";
 
 /// Config for [`ExtractTar`]
+#[non_exhaustive]
 pub struct ExtractTarConfig {
-    tar_len: u64,
-    tar: Box<dyn io::Read + Send>,
-    target_dir: PathBuf,
-    strict: bool,
-}
+    /// estimated length of `tar`, used for progress reporting only. Pass `0` for indeterminate.
+    pub tar_len: u64,
+    /// TAR stream from start to end. Must contain only directory and file entries.
+    pub tar: Box<dyn io::Read + Send>,
+    /// Directory that will be created or merged with the `tar` root directory.
+    pub target_dir: PathBuf,
 
+    /// Enable strict errors.
+    pub strict: bool,
+}
 impl ExtractTarConfig {
     /// New config.
     ///

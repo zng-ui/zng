@@ -250,16 +250,26 @@ macro_rules! impl_save {
 impl $Config {
     /// Serialize and write config to file.
     ///
+    /// The file is written using a [`WriteFile`] transaction, in case of error an existing `file` is not touched and
+    /// all partial writes are removed.
+    ///
     /// The format is a ZStandard compressed JSON.
+    ///
+    /// [`WriteFile`]: https://zng-ui.github.io/doc/zng/fs_watcher/struct.WriteFile.html
     pub fn save_blocking(&self, file: &std::path::Path) -> std::io::Result<()> {
-        save(self, file)
+        save(self, file.to_owned())
     }
 
     /// Serialize and write config to file.
     ///
+    /// The file is written using a [`WriteFile`] transaction, in case of error an existing `file` is not touched and
+    /// all partial writes are removed.
+    ///
     /// The format is a ZStandard compressed JSON.
+    ///
+    /// [`WriteFile`]: https://zng-ui.github.io/doc/zng/fs_watcher/struct.WriteFile.html
     pub async fn save(self, file: std::path::PathBuf) -> std::io::Result<()> {
-        zng_task::wait(move || save(&self, &file)).await
+        zng_task::wait(move || save(&self, file)).await
     }
 
     /// Read and deserialize config from file.
@@ -282,12 +292,13 @@ impl $Config {
 impl_save! { UninstallConfig, PreparedInstallConfig }
 
 #[cfg(feature = "save")]
-fn save(config: &impl serde::Serialize, file: &std::path::Path) -> std::io::Result<()> {
-    let file = std::fs::File::create(file)?;
-    let mut zstd = zstd::Encoder::new(file, 22)?;
+fn save(config: &impl serde::Serialize, file: std::path::PathBuf) -> std::io::Result<()> {
+    let mut file = zng_ext_fs_watcher::WriteFile::open(file)?;
+    // encoder already creates an optimal BufWriter internally
+    let mut zstd = zstd::Encoder::new(&mut *file, 22)?;
     serde_json::to_writer(&mut zstd, config)?;
     zstd.finish()?;
-    Ok(())
+    file.commit()
 }
 
 #[cfg(feature = "save")]
