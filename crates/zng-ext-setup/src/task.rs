@@ -260,6 +260,32 @@ impl SetupTaskError {
         // Into<Box.. because this conversion is implemented for types like String
         Self::Other(vec![error.into().into()])
     }
+
+    /// Add an IO error, preserving the current error.
+    pub fn push_io(&mut self, related_path: PathBuf, error: std::io::Error) {
+        match &mut *self {
+            SetupTaskError::Io(errors) => errors.push((related_path, Arc::new(error))),
+            SetupTaskError::Other(errors) => errors.push(Arc::new(Self::io(related_path, error))),
+            e => {
+                *self = Self::other(std::mem::replace(e, Self::Io(vec![])));
+                self.push_io(related_path, error);
+            }
+        }
+    }
+
+    /// Add another error, preserving the current error.
+    pub fn push_other(&mut self, error: impl Into<Box<dyn std::error::Error + Send + Sync>>) {
+        self.push_other_impl(error.into().into());
+    }
+    fn push_other_impl(&mut self, error: Arc<dyn Error + Send + Sync>) {
+        match &mut *self {
+            SetupTaskError::Other(errors) => errors.push(error),
+            e => {
+                *self = Self::other(std::mem::replace(e, Self::Io(vec![])));
+                self.push_other_impl(error);
+            }
+        }
+    }
 }
 /// Inner errors only compare `Arc` pointer.
 impl PartialEq for SetupTaskError {
