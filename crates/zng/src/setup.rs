@@ -84,13 +84,19 @@
 //!
 //! #[cfg(windows)]
 //! mod windows_setup {
+//!     use std::path::PathBuf;
 //!     use zng::prelude::*;
 //!     use zng::setup::{task as setup_task, *};
 //!
 //!     pub fn setup_main() {
+//!         install_main();
+//!         uninstall_main();
+//!     }
+//!
+//!     fn install_main() {
 //!         // connect if a valid SFX_ARGS is set.
 //!         let sfx = match SfxClient::connect_blocking() {
-//!             Ok(c) => c,
+//!             Ok(c) => PathBuf::from(c),
 //!             Err(e) => return assert!(e.is_no_sfx(), "{e}"),
 //!         };
 //!
@@ -107,15 +113,40 @@
 //!             let mut install_cfg = InstallConfig::new();
 //!
 //!             // first task, extract TAR read from SFX
-//!             let data = sfx.read("data").await.unwrap().into_blocking().await;
-//!             let extract_cfg = setup_task::ExtractTarConfig::from_sfx(data, destination.into());
+//!             let extract_cfg = setup_task::ExtractTarConfig::from_sfx(sfx.deferred("data"), destination.clone());
 //!             install_cfg.push::<setup_task::ExtractTar>("extract", extract_cfg);
 //!
-//!             // install
-//!             let uninstall_cfg = SETUP.install(install_cfg, None).wait_rsp().await.unwrap();
+//!             // second task, copy installer exe because it is the app exe too
+//!             let app_exe = destination.join("bin/my-app.exe");
+//!             let copy_exe_cfg = setup_task::CopyCurrentExeConfig::new(app_exe.clone());
+//!             install_cfg.push::<setup_task::CopyCurrentExe>("", copy_exe_cfg);
+//!
+//!             // third task, register app exe as self uninstaller
+//!             let register_cfg = setup_task::RegisterUninstallerConfig::new_su(app_exe, vec![], vec![], destination);
+//!             install_cfg.push::<setup_task::RegisterUninstaller>("", register_cfg);
+//!
+//!             // install and save uninstaller data
+//!             SETUP.install_save(install_cfg, None).wait_rsp().await.unwrap();
 //!         });
 //!
-//!         // interrupt normal app
+//!         zng::env::exit(0);
+//!     }
+//!
+//!     fn uninstall_main() {
+//!         // gets if is running from a temporary uninstaller copy
+//!         let su = match SelfUninstall::get() {
+//!             Some(su) => su,
+//!             None => return,
+//!         };
+//!
+//!         let mut app = APP.defaults().run_headless(false);
+//!         app.run_task(async move {
+//!             // SETUP.register_task_type(..); // register any custom setup task
+//!
+//!             // load `UninstallConfig` and run uninstall
+//!             SETUP.uninstall_load(su.install_location()).wait_rsp().await.unwrap();
+//!         });
+//!
 //!         zng::env::exit(0);
 //!     }
 //! }
@@ -134,6 +165,9 @@
 //! # use zng::prelude::*;
 //! # use zng::setup::{task as setup_task, *};
 //! # use zng::wizard::WIZARD;
+//! # fn same_install_cfg() -> InstallConfig {
+//! # InstallConfig::new()
+//! # }
 //! # fn demo(sfx: SfxClient) -> UiNode {
 //! let destination_page = page::InstallDirPage::new();
 //! let destination = destination_page.install_dir.clone();
@@ -148,12 +182,7 @@
 //!         args.propagation.stop();
 //!
 //!         // define install operation
-//!         let mut install_cfg = InstallConfig::new();
-//!
-//!         // first task, extract TAR read from SFX
-//!         let data = sfx.read("data").await.unwrap().into_blocking().await;
-//!         let extract_cfg = setup_task::ExtractTarConfig::from_sfx(data, destination.get());
-//!         install_cfg.push::<setup_task::ExtractTar>("extract", extract_cfg);
+//!         let install_cfg = same_install_cfg();
 //!
 //!         // begin install
 //!         let r = SETUP.install(install_cfg, None);
@@ -161,7 +190,7 @@
 //!         // go to progress page, wizard cannot back to `pages` after this call
 //!         WIZARD.selected_page().set(page::StatusPage::new().build());
 //!
-//!         // wait
+//!         // wait install
 //!         let uninstall_cfg = r.wait_rsp().await.unwrap();
 //!
 //!         // go to finish page
@@ -175,6 +204,18 @@
 //! [`SetupWizard!`]: struct@SetupWizard
 //! [`clap::Parser::parse_from`]: https://docs.rs/clap/latest/clap/trait.Parser.html#method.parse_from
 //!
+//! ### Self Uninstall
+//!
+//! On uninstall the app executable needs to run as a setup app again, this time as an uninstaller. Because the
+//! app executable also needs to be removed it first copies itself to a temp dir, runs that copy as the uninstaller,
+//! running is a way that causes the uninstaller exe to also be removed once the process exits.
+//!
+//! This entire dance happens automatically if you use `RegisterUninstallerConfig::new_su` to register the uninstaller.
+//! Compiling with setup feature generates an `on_process_start!` handler that intercepts the uninstall request, creates
+//! the temporary copy and runs it.
+//!
+//! The [`SelfUninstaller::get`] is `Some(_)` when the process is running as an uninstall setup.
+//!
 //! # Full API
 //!
 //! See [`zng_ext_setup`] and [`zng_wgt_setup`] for the full API.
@@ -182,8 +223,8 @@
 pub use zng_wgt_setup::{APP_ID_VAR, APP_NAME_VAR, APP_ORG_VAR, APP_VERSION_VAR, SETUP_OP_VAR, SetupOp, SetupWizard};
 
 pub use zng_ext_setup::{
-    InstallConfig, PreparedInstallConfig, SETUP, SetupError, SetupErrorState, SetupOpStatus, SetupStatus, SfxClient, SfxDataInfo, SfxError,
-    UninstallConfig,
+    InstallConfig, PreparedInstallConfig, SETUP, SelfUninstaller, SetupError, SetupErrorState, SetupOpStatus, SetupStatus, SfxClient,
+    SfxDataInfo, SfxError, UninstallConfig,
 };
 
 /// Common setup tasks and custom task API.

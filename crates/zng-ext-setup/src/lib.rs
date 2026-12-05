@@ -26,3 +26,6 @@ pub use service::*;
 
 mod sfx_client;
 pub use sfx_client::*;
+
+mod self_uninstall;
+pub use self_uninstall::*;
