@@ -98,13 +98,13 @@ impl RegisterUninstallerConfig {
         }
     }
 
-    /// New with standard args that cause [`SelfUninstaller`] to run the app in uninstaller mode.
+    /// New with standard args that cause [`SelfUninstallArgs`] to run the app in uninstaller mode.
     ///
-    /// The `args` and `silent_args` args are set with args that signal the [`SelfUninstaller`] process handler. This
+    /// The `args` and `silent_args` args are set with args that signal the [`SelfUninstallArgs`] process handler. This
     /// is required because Windows only allows registering args for uninstallers, no env vars or other signaling
     /// is possible. You can push extra custom args, but do not clear those fields.
     ///
-    /// [`SelfUninstaller`]: crate::SelfUninstaller
+    /// [`SelfUninstallArgs`]: crate::SelfUninstallArgs
     pub fn new_su(app_exe: PathBuf, install_location: PathBuf) -> Self {
         let args = vec!["--zng-self-uninstall-path".into(), install_location.display().to_txt()];
         let mut silent_args = args.clone();

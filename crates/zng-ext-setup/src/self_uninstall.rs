@@ -17,21 +17,21 @@ zng_env::on_process_start!(|_| {
 
 /// Self uninstaller arguments.
 #[non_exhaustive]
-pub struct SelfUninstaller {
+pub struct SelfUninstallArgs {
     args: Vec<Txt>,
     install_location: PathBuf,
     silent: bool,
 }
-impl SelfUninstaller {
+impl SelfUninstallArgs {
     /// Get self uninstaller arguments if is running as an uninstaller.
-    pub fn get() -> Option<Self> {
+    pub fn parse() -> Option<Self> {
         let mut out = Self {
             args: Vec::with_capacity(1),
             install_location: PathBuf::new(),
             silent: false,
         };
 
-        let args = std::env::var("SELF_UNINSTALLER_ARGS").ok()?;
+        let args = std::env::var("SELF_UNINSTALL_ARGS").ok()?;
         let mut args = args.lines();
         while let Some(arg) = args.next() {
             if let Some(arg) = arg.strip_prefix("--zng-self-uninstall-") {
@@ -142,7 +142,7 @@ mod windows {
             let mut attempt = 0;
             loop {
                 match Command::new(temp_exe)
-                    .env("SELF_UNINSTALLER_ARGS", args)
+                    .env("SELF_UNINSTALL_ARGS", args)
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
@@ -185,7 +185,7 @@ mod unix {
 
         let child = unsafe {
             Command::new(temp_exe)
-                .env("SELF_UNINSTALLER_ARGS", args)
+                .env("SELF_UNINSTALL_ARGS", args)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
