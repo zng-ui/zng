@@ -134,7 +134,7 @@
 //!
 //!     fn uninstall_main() {
 //!         // gets if is running from a temporary uninstaller copy
-//!         let su = match SelfUninstall::get() {
+//!         let su = match SelfUninstallArgs::parse() {
 //!             Some(su) => su,
 //!             None => return,
 //!         };
@@ -214,7 +214,7 @@
 //! Compiling with setup feature generates an `on_process_start!` handler that intercepts the uninstall request, creates
 //! the temporary copy and runs it.
 //!
-//! The [`SelfUninstaller::get`] is `Some(_)` when the process is running as an uninstall setup.
+//! The [`SelfUninstallArgs::parse`] is `Some(_)` when the process is running as an uninstall setup.
 //!
 //! # Full API
 //!
@@ -223,7 +223,7 @@
 pub use zng_wgt_setup::{APP_ID_VAR, APP_NAME_VAR, APP_ORG_VAR, APP_VERSION_VAR, SETUP_OP_VAR, SetupOp, SetupWizard};
 
 pub use zng_ext_setup::{
-    InstallConfig, PreparedInstallConfig, SETUP, SelfUninstaller, SetupError, SetupErrorState, SetupOpStatus, SetupStatus, SfxClient,
+    InstallConfig, PreparedInstallConfig, SETUP, SelfUninstallArgs, SetupError, SetupErrorState, SetupOpStatus, SetupStatus, SfxClient,
     SfxDataInfo, SfxError, UninstallConfig,
 };
 
