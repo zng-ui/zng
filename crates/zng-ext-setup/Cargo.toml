@@ -58,3 +58,6 @@ features = [
     "Win32_Storage_EnhancedStorage",
     "Win32_System_Ole",
 ]
+
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2.191", default-features = false }

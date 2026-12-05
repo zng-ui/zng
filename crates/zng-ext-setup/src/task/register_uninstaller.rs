@@ -32,6 +32,8 @@ pub struct RegisterUninstallerConfig {
     pub app_id: Txt,
 
     /// Uninstaller executable.
+    ///
+    /// Must be an absolute path.
     pub uninstaller: PathBuf,
     /// Arguments for the uninstaller that can show a GUI.
     pub args: Vec<Txt>,
@@ -65,7 +67,9 @@ pub struct RegisterUninstallerConfig {
     ///
     /// If this is empty the `uninstaller` executable is used.
     pub icon: PathBuf,
-    /// App install location.
+    /// Primary install location.
+    ///
+    /// Must be an absolute path.
     pub install_location: PathBuf,
     /// Estimated sum total of the files installed.
     ///
@@ -92,6 +96,20 @@ impl RegisterUninstallerConfig {
             icon: PathBuf::new(),
             estimated_size: ByteLength(0),
         }
+    }
+
+    /// New with standard args that cause [`SelfUninstaller`] to run the app in uninstaller mode.
+    ///
+    /// The `args` and `silent_args` args are set with args that signal the [`SelfUninstaller`] process handler. This
+    /// is required because Windows only allows registering args for uninstallers, no env vars or other signaling
+    /// is possible. You can push extra custom args, but do not clear those fields.
+    ///
+    /// [`SelfUninstaller`]: crate::SelfUninstaller
+    pub fn new_su(app_exe: PathBuf, install_location: PathBuf) -> Self {
+        let args = vec!["--zng-self-uninstall-path".into(), install_location.display().to_txt()];
+        let mut silent_args = args.clone();
+        silent_args.push("--zng-self-uninstall-silent".into());
+        Self::new(app_exe, args, silent_args, install_location)
     }
 }
 
@@ -150,6 +168,21 @@ impl super::SetupTask for RegisterUninstaller {
             }
             impl std::error::Error for InvalidAppId {}
             return Err(SetupTaskError::other(InvalidAppId));
+        }
+
+        // validate paths
+        for (name, path) in [("uninstaller", &d.uninstaller), ("install_location", &d.install_location)] {
+            if !path.exists() {
+                #[derive(Debug)]
+                struct InvalidPath(&'static str);
+                impl fmt::Display for InvalidPath {
+                    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                        write!(f, "invalid {}, must be absolute path", self.0)
+                    }
+                }
+                impl std::error::Error for InvalidPath {}
+                return Err(SetupTaskError::other(InvalidPath(name)));
+            }
         }
 
         let uninstaller = format!("{}", escape_arg(&path_utf8(d.uninstaller)?));

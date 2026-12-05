@@ -38,13 +38,43 @@ impl SETUP {
         });
     }
 
+    /// Enqueue a new install operation that handles result.
+    ///
+    /// Thill will [`install`] and [`save`] uninstall data to an standard path.
+    ///
+    /// The uninstall data is saved to `{install_location}/uninstall.bin`, the location is retrieved from
+    /// the `RegisterUninstaller` data on Windows or [`ExtractTar`] data on Unix, install fails if the location cannot be retrieved
+    /// from `config`.
+    ///
+    /// Returns a response var that updates once with the result of the operation. If
+    /// successful the result is the extracted `install_location` that can be used with [`uninstall_load`].
+    ///
+    /// The install data is saved on success or in case the installation fails with [`SetupErrorState::PartialInstall`].
+    ///
+    /// [`install`]: Self::install
+    /// [`save`]: UninstallConfig::save
+    /// [`ExtractTar`]: crate::task::ExtractTar
+    /// [`uninstall_load`]: Self::uninstall_load
+    #[cfg(feature = "save")]
+    pub fn install_save(
+        &self,
+        config: InstallConfig,
+        update: Option<UninstallConfig>,
+    ) -> ResponseVar<Result<std::path::PathBuf, SetupError>> {
+        let (r, rsp) = response_var();
+        UPDATES.once_update("install_save", move || {
+            SETUP_SV.write().run(async move { install_save(config, update).await }, r);
+        });
+        rsp
+    }
+
     /// Enqueue a new install operation.
     ///
     /// This will [prepare] and [commit] an install.
     ///
     /// Returns a response var that updates once with the result of the operation. If
-    /// successful an [`UninstallConfig`], this data can be (de)serialized and used with
-    /// to [`uninstall`].
+    /// successful an [`UninstallConfig`] is set, this data can be (de)serialized and used
+    /// with [`uninstall`].
     ///
     /// [prepare]: Self::prepare_install
     /// [commit]: Self::commit_install
@@ -111,6 +141,19 @@ impl SETUP {
         let (r, rsp) = response_var();
         UPDATES.once_update("commit_install", move || {
             SETUP_SV.write().run(async move { commit_install(config).await }, r);
+        });
+        rsp
+    }
+
+    /// Enqueue a new [`load`] and [`uninstall`] operation.
+    ///
+    /// [`load`]: UninstallConfig::load
+    /// [`uninstall`]: Self::uninstall
+    #[cfg(feature = "save")]
+    pub fn uninstall_load(&self, install_location: std::path::PathBuf) -> ResponseVar<Result<(), SetupError>> {
+        let (r, rsp) = response_var();
+        UPDATES.once_update("uninstall_load", move || {
+            SETUP_SV.write().run(async move { uninstall_load(install_location).await }, r);
         });
         rsp
     }
@@ -204,9 +247,50 @@ impl InstallConfig {
         &self.tasks
     }
 
-    /// Inspect the task config.
+    /// Deprecated, use `get`.
+    #[deprecated = "use `get`"]
     pub fn config<T: SetupTask>(&self, index: usize) -> Option<&T::InstallConfig> {
         self.cfg.get(index)?.1.downcast_ref()
+    }
+
+    /// Reference the task config, if its present in [`tasks`].
+    ///
+    /// If `name` is not set matches any name.
+    ///
+    /// [`tasks`]: Self::tasks
+    pub fn get<T: SetupTask>(&self, name: Option<&str>) -> Option<&T::InstallConfig> {
+        let t = T::task_type_id();
+        for ((t_id, t_name), (_, cfg)) in self.tasks.iter().zip(&self.cfg) {
+            if &t == t_id {
+                if let Some(name) = name
+                    && name != t_name
+                {
+                    continue;
+                }
+                return cfg.downcast_ref();
+            }
+        }
+        None
+    }
+
+    /// Mutable reference the task config, if its present in [`tasks`].
+    ///  
+    /// If `name` is not set matches any name.
+    ///
+    /// [`tasks`]: Self::tasks
+    pub fn get_mut<T: SetupTask>(&mut self, name: Option<&str>) -> Option<&mut T::InstallConfig> {
+        let t = T::task_type_id();
+        for ((t_id, t_name), (_, cfg)) in self.tasks.iter().zip(&mut self.cfg) {
+            if &t == t_id {
+                if let Some(name) = name
+                    && name != t_name
+                {
+                    continue;
+                }
+                return cfg.downcast_mut();
+            }
+        }
+        None
     }
 }
 
@@ -418,7 +502,7 @@ pub enum SetupErrorState {
     /// Operation attempts to complete as much of the uninstall as possible, so all tasks without error
     /// have completed successfully.
     ///
-    ///
+    /// If all tasks completed successfully this represents a post uninstall cleanup error.
     PartialUninstall,
 }
 
@@ -559,6 +643,65 @@ impl Setup {
         }
         Err(SetupTaskError::UnknownType(id.clone()))
     }
+}
+
+#[cfg(feature = "save")]
+const UNINSTALL_BIN: &str = "uninstall.bin";
+
+#[cfg(feature = "save")]
+async fn install_save(config: InstallConfig, update: Option<UninstallConfig>) -> Result<std::path::PathBuf, SetupError> {
+    #[cfg(windows)]
+    let install_path = match config.get::<crate::task::RegisterUninstaller>(None) {
+        Some(cfg) => cfg.install_location.clone(),
+        None => {
+            return Err(SetupError::op_error(
+                SetupTaskError::other("can only `install_save` with configs with `RegisterUninstaller`"),
+                SetupErrorState::Canceled,
+            ));
+        }
+    };
+    #[cfg(not(windows))]
+    let install_path = match config.get::<crate::task::ExtractTar>(None) {
+        Some(cfg) => cfg.target_dir.clone(),
+        None => {
+            return Err(SetupError::op_error(
+                SetupTaskError::other("can only `install_save` with configs with `ExtractTar`"),
+                SetupErrorState::Canceled,
+            ));
+        }
+    };
+    let uninstall_file = install_path.join(UNINSTALL_BIN);
+
+    let r = install(config, update).await;
+    let (uninstall, mut r) = match r {
+        Ok(d) => (d, Ok(install_path)),
+        Err(e) => match &e.state {
+            SetupErrorState::PartialInstall { data, .. } => (data.clone(), Err(e)),
+            SetupErrorState::Canceled | SetupErrorState::PartialPrepareInstall => return Err(e),
+            SetupErrorState::PartialUninstall => unreachable!(),
+        },
+    };
+
+    if let Err(e) = uninstall.clone().save(uninstall_file.clone()).await {
+        if let Err(re) = &mut r {
+            std::debug_assert_matches!(&re.state, SetupErrorState::PartialInstall { .. });
+            if let Some(re) = &mut re.op_error {
+                re.push_io(uninstall_file, e);
+            } else {
+                re.op_error = Some(SetupTaskError::io(uninstall_file, e));
+            }
+        } else {
+            r = Err(SetupError::op_error(
+                SetupTaskError::io(uninstall_file, e),
+                SetupErrorState::PartialInstall {
+                    data: uninstall,
+                    no_data: vec![],
+                },
+            ));
+        }
+    }
+
+    r
 }
 
 async fn install(config: InstallConfig, update: Option<UninstallConfig>) -> Result<UninstallConfig, SetupError> {
@@ -860,6 +1003,37 @@ async fn commit_install(config: PreparedInstallConfig) -> Result<UninstallConfig
                 no_data: err_no_clean,
             },
         ))
+    }
+}
+
+#[cfg(feature = "save")]
+async fn uninstall_load(install_location: std::path::PathBuf) -> Result<(), SetupError> {
+    let bin = install_location.join(UNINSTALL_BIN);
+    let data = match UninstallConfig::load(bin.clone()).await {
+        Ok(d) => d,
+        Err(e) => return Err(SetupError::op_error(SetupTaskError::io(bin, e), SetupErrorState::Canceled)),
+    };
+    match uninstall(data).await {
+        Ok(()) => {
+            use std::io::ErrorKind;
+            if let Err(e) = zng_task::fs::remove_file(&bin).await
+                && !matches!(e.kind(), ErrorKind::NotFound)
+            {
+                return Err(SetupError::op_error(SetupTaskError::io(bin, e), SetupErrorState::PartialUninstall));
+            }
+
+            if let Err(e) = zng_task::fs::remove_dir(&install_location).await
+                && !matches!(e.kind(), ErrorKind::NotFound | ErrorKind::DirectoryNotEmpty)
+            {
+                return Err(SetupError::op_error(
+                    SetupTaskError::io(install_location, e),
+                    SetupErrorState::PartialUninstall,
+                ));
+            }
+
+            Ok(())
+        }
+        e => e,
     }
 }
 

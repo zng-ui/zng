@@ -4,6 +4,9 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+* Add `SETUP.install_save` and `uninstall_load`.
+* Add `zng::setup::SelfUninstaller`.
+* Add `RegisterUninstallerConfig::new_su` helper.
 * Add `SetupTaskError::push*` API.
 * `UninstallConfig::save` now uses non destructive transaction.
 * Add `CreateShortcutConfig::new_desktop`.
