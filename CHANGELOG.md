@@ -4,6 +4,7 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+* Add `zng::setup::exit_code`.
 * Add `SETUP.install_save` and `uninstall_load`.
 * Add `zng::setup::SelfUninstallArgs`.
 * Add `RegisterUninstallerConfig::new_su` helper.

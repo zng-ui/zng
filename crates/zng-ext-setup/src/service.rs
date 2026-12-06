@@ -10,7 +10,10 @@ use zng_task::{Progress, parking_lot::Mutex};
 use zng_txt::Txt;
 use zng_var::{IntoVar, ResponderVar, ResponseVar, Var, VarEq, VarValue, const_var, response_var, var};
 
-use crate::task::{SetupTask, SetupTaskError, SetupTaskType, TaskTypeId};
+use crate::{
+    exit_code,
+    task::{SetupTask, SetupTaskError, SetupTaskType, TaskTypeId},
+};
 
 /// Setup service.
 ///
@@ -399,8 +402,6 @@ fn load<T: serde::de::DeserializeOwned>(file: &std::path::Path) -> std::io::Resu
 #[non_exhaustive]
 pub struct SetupError {
     /// Error associated with operation itself that affects all tasks.
-    ///
-    /// This is often [`SetupTaskError::CorruptedTaskData`] detected
     pub op_error: Option<SetupTaskError>,
 
     /// Errors associated with a task in the operation.
@@ -459,6 +460,28 @@ impl SetupError {
             SetupTaskError::CorruptedTaskData(Arc::new(CorruptedOpConfig(config_name))),
             SetupErrorState::Canceled,
         )
+    }
+
+    /// Gets the best [`exit_code`] given the error state.
+    pub fn exit_code(&self) -> i32 {
+        match &self.state {
+            SetupErrorState::Canceled => {
+                if self.op_error.is_none() && self.task_errors.is_empty() {
+                    exit_code::ERROR_INSTALL_USEREXIT
+                } else {
+                    exit_code::ERROR_INSTALL_FAILURE
+                }
+            }
+            SetupErrorState::PartialPrepareInstall => exit_code::ERROR_INSTALL_FAILURE,
+            SetupErrorState::PartialInstall { .. } | SetupErrorState::PartialUninstall => exit_code::ERROR_INSTALL_FAILURE,
+        }
+    }
+
+    /// Exit the process with [`exit_code`]
+    ///
+    /// [`exit_code`]: Self::exit_code
+    pub fn exit(&self) -> ! {
+        zng_env::exit(self.exit_code())
     }
 }
 
