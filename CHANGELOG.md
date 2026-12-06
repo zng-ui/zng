@@ -4,6 +4,7 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+* Crash dialog process now does not use stdout to message the crash handler process.
 * Add `zng::setup::exit_code`.
 * Add `SETUP.install_save` and `uninstall_load`.
 * Add `zng::setup::SelfUninstallArgs`.
