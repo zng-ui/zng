@@ -1,7 +1,7 @@
 #![allow(clippy::result_large_err)]
 
 use core::fmt;
-use std::{any::Any, collections::VecDeque, pin::Pin, sync::Arc};
+use std::{any::Any, collections::VecDeque, io::Write, pin::Pin, sync::Arc};
 
 use zng_app::{event::app_local, update::UPDATES};
 use zng_clone_move::clmv;
@@ -463,6 +463,12 @@ impl SetupError {
     }
 
     /// Gets the best [`exit_code`] given the error state.
+    ///
+    /// Note that if the setup app-process is built with `"crash_handler"` feature the
+    /// crash-handler will detect any error code as a crash, see [`exit`] source code for
+    /// how do avoid this.
+    ///
+    /// [`exit`]: Self::exit
     pub fn exit_code(&self) -> i32 {
         match &self.state {
             SetupErrorState::Canceled => {
@@ -481,7 +487,18 @@ impl SetupError {
     ///
     /// [`exit_code`]: Self::exit_code
     pub fn exit(&self) -> ! {
-        zng_env::exit(self.exit_code())
+        // can't call this function from here because it is feature gated
+        // zng::app::crash_handler::force_exit(self.exit_code())
+        let code = self.exit_code();
+        if let Ok(file) = std::env::var("ZNG_CRASH_RESPONSE") {
+            let file = std::path::PathBuf::from(file);
+            if file.is_absolute()
+                && let Ok(mut file) = std::fs::File::create(file)
+            {
+                let _ = file.write_fmt(format_args!("exit {code}"));
+            }
+        }
+        zng_env::exit(code)
     }
 }
 

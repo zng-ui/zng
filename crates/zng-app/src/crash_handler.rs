@@ -91,6 +91,7 @@ pub fn restart_count() -> usize {
 const APP_PROCESS: &str = "ZNG_CRASH_HANDLER_APP";
 const DIALOG_PROCESS: &str = "ZNG_CRASH_HANDLER_DIALOG";
 const DUMP_CHANNEL: &str = "ZNG_MINIDUMP_CHANNEL";
+/// This var name is public API
 const RESPONSE_FILE: &str = "ZNG_CRASH_RESPONSE";
 
 #[doc(hidden)]
@@ -279,6 +280,12 @@ impl fmt::Display for CrashArgs {
 /// Terminates the current process and crash handler process with the specified exit code.
 ///
 /// Unlike [`zng::env::exit`] this will signal the crash handler process to just exit with the same code.
+///
+/// ## Manual Signal
+///
+/// To support this function from crates that cannot call it directly you can manually signal the crash-handler process,
+/// if `std::env::var("ZNG_CRASH_RESPONSE")` is set to a file path, create the file and write `"exit {code}"`, proceed to
+/// exit with the same code.
 ///
 /// [`zng::env::exit`]: https://zng-ui.github.io/doc/zng/env/fn.exit.html
 pub fn force_exit(code: i32) -> ! {
