@@ -224,7 +224,7 @@ pub use zng_wgt_setup::{APP_ID_VAR, APP_NAME_VAR, APP_ORG_VAR, APP_VERSION_VAR, 
 
 pub use zng_ext_setup::{
     InstallConfig, PreparedInstallConfig, SETUP, SelfUninstallArgs, SetupError, SetupErrorState, SetupOpStatus, SetupStatus, SfxClient,
-    SfxDataInfo, SfxError, UninstallConfig,
+    SfxDataInfo, SfxError, UninstallConfig, exit_code,
 };
 
 /// Common setup tasks and custom task API.

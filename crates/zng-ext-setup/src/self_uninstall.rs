@@ -61,6 +61,11 @@ impl SelfUninstallArgs {
     }
 
     /// If the system requested a silent uninstall.
+    ///
+    /// If this is `true` no UI must present, not even error messages, a standard [`exit_code`]
+    /// must be used to communicate uninstall status.
+    ///
+    /// [`exit_code`]: crate::exit_code
     pub fn silent(&self) -> bool {
         self.silent
     }

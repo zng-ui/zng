@@ -286,6 +286,10 @@ zng_unique_id::hot_static! {
 /// Terminates the current process with the specified exit code.
 ///
 /// This function must be used instead of `std::process::exit` as it runs the [`on_process_exit`].
+///
+/// See also [`zng::app::crash_handler::force_exit`] to exit with an error code without triggering the crash handler.
+///
+/// [`zng::app::crash_handler::force_exit`]: https://zng-ui.github.io/doc/zng/app/crash_handler/fn.force_exit.html
 pub fn exit(code: i32) -> ! {
     run_exit_handlers(code);
     std::process::exit(code)

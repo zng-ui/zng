@@ -9,6 +9,7 @@
 
 use std::{
     fmt,
+    io::Write,
     path::{Path, PathBuf},
     sync::{Arc, atomic::AtomicBool},
     time::SystemTime,
@@ -90,7 +91,8 @@ pub fn restart_count() -> usize {
 const APP_PROCESS: &str = "ZNG_CRASH_HANDLER_APP";
 const DIALOG_PROCESS: &str = "ZNG_CRASH_HANDLER_DIALOG";
 const DUMP_CHANNEL: &str = "ZNG_MINIDUMP_CHANNEL";
-const RESPONSE_PREFIX: &str = "zng_crash_response: ";
+/// This var name is public API
+const RESPONSE_FILE: &str = "ZNG_CRASH_RESPONSE";
 
 #[doc(hidden)]
 #[linkme::distributed_slice]
@@ -228,23 +230,27 @@ impl CrashArgs {
         self.app_crashes.last().unwrap()
     }
 
+    fn write_rsp(args: std::fmt::Arguments) -> Option<()> {
+        std::fs::File::create(std::env::var(RESPONSE_FILE).ok()?).ok()?.write_fmt(args).ok()
+    }
+
     /// Restart the app-process with same argument as the latest crash.
     pub fn restart(&self) -> ! {
         let json_args = serde_json::to_string(&self.latest().args[..]).unwrap();
-        println!("{RESPONSE_PREFIX}restart {json_args}");
+        Self::write_rsp(format_args!("restart {json_args}"));
         zng_env::exit(0)
     }
 
     /// Restart the app-process with custom arguments.
     pub fn restart_with(&self, args: &[Txt]) -> ! {
         let json_args = serde_json::to_string(&args).unwrap();
-        println!("{RESPONSE_PREFIX}restart {json_args}");
+        Self::write_rsp(format_args!("restart {json_args}"));
         zng_env::exit(0)
     }
 
     /// Exit the monitor-process (application) with code.
     pub fn exit(&self, code: i32) -> ! {
-        println!("{RESPONSE_PREFIX}exit {code}");
+        Self::write_rsp(format_args!("exit {code}"));
         zng_env::exit(0)
     }
 
@@ -269,6 +275,22 @@ impl fmt::Display for CrashArgs {
 
         Ok(())
     }
+}
+
+/// Terminates the current process and crash handler process with the specified exit code.
+///
+/// Unlike [`zng::env::exit`] this will signal the crash handler process to just exit with the same code.
+///
+/// ## Manual Signal
+///
+/// To support this function from crates that cannot call it directly you can manually signal the crash-handler process,
+/// if `std::env::var("ZNG_CRASH_RESPONSE")` is set to a file path, create the file and write `"exit {code}"`, proceed to
+/// exit with the same code.
+///
+/// [`zng::env::exit`]: https://zng-ui.github.io/doc/zng/env/fn.exit.html
+pub fn force_exit(code: i32) -> ! {
+    CrashArgs::write_rsp(format_args!("exit {code}"));
+    zng_env::exit(code)
 }
 
 /// Info about an app-process crash.
@@ -576,7 +598,7 @@ fn crash_handler_monitor_process(
                 .env(APP_PROCESS, format!("restart-{}", dialog_args.app_crashes.len()))
                 .args(args.iter()),
         ) {
-            Ok((status, stdout, stderr, dump_file)) => {
+            Ok((status, stdout, stderr, response, dump_file)) => {
                 if status.success() {
                     let code = status.code().unwrap_or(0);
                     tracing::info!(
@@ -611,6 +633,15 @@ fn crash_handler_monitor_process(
                             );
                             zng_env::exit(1);
                         }
+                    }
+                    if let Some(code) = code
+                        && let Some(cs) = response.strip_prefix("exit ")
+                    {
+                        let ca = cs.parse::<i32>();
+                        if ca == Ok(code) {
+                            zng_env::exit(code);
+                        }
+                        tracing::error!("app-process requested exit with code {cs:?}, but exited with code {code}");
                     }
 
                     tracing::error!(
@@ -683,6 +714,7 @@ fn crash_handler_monitor_process(
                                 std::process::ExitStatus::default(),
                                 tap::StdoutTap::dummy(),
                                 tap::StderrTap::dummy(),
+                                String::new(),
                                 None,
                             ))
                         };
@@ -695,15 +727,9 @@ fn crash_handler_monitor_process(
                         }
 
                         let response = match dialog_result {
-                            Ok((dlg_status, dlg_stdout, dlg_stderr, dlg_dump_file)) => {
+                            Ok((dlg_status, dlg_stdout, dlg_stderr, response, dlg_dump_file)) => {
                                 if dlg_status.success() {
-                                    let dlg_stdout = dlg_stdout.into_string_blocking(false);
-                                    dlg_stdout
-                                        .lines()
-                                        .filter_map(|l| l.trim().strip_prefix(RESPONSE_PREFIX))
-                                        .next_back()
-                                        .unwrap_or("exit 0")
-                                        .to_owned()
+                                    response
                                 } else {
                                     let code = dlg_status.code();
                                     #[allow(unused_mut)] // Windows has no signal
@@ -763,6 +789,8 @@ fn crash_handler_monitor_process(
                         } else if let Some(code) = response.strip_prefix("exit ") {
                             let code: i32 = code.parse().expect("crash dialog-process did not respond 'code' correctly");
                             zng_env::exit(code);
+                        } else if response.is_empty() {
+                            zng_env::exit(0)
                         } else {
                             panic!("crash dialog-process did not respond correctly")
                         }
@@ -776,18 +804,21 @@ fn crash_handler_monitor_process(
 fn run_process(
     dump_dir: Option<&Path>,
     command: &mut std::process::Command,
-) -> std::io::Result<(std::process::ExitStatus, tap::StdoutTap, tap::StderrTap, Option<PathBuf>)> {
+) -> std::io::Result<(std::process::ExitStatus, tap::StdoutTap, tap::StderrTap, String, Option<PathBuf>)> {
     struct DumpServer {
         shutdown: Arc<AtomicBool>,
         runner: std::thread::JoinHandle<Option<PathBuf>>,
     }
+    let uuid = uuid::Uuid::new_v4();
+    let temp_dir = std::env::temp_dir();
+
     let mut dump_server = None;
     if let Some(dump_dir) = dump_dir {
         match std::fs::create_dir_all(dump_dir) {
             Ok(_) => {
-                let uuid = uuid::Uuid::new_v4();
                 let dump_file = dump_dir.join(format!("{}.dmp", uuid.simple()));
-                let dump_channel = std::env::temp_dir().join(format!("zng-crash-{}", uuid.simple()));
+                let dump_channel = temp_dir.join(format!("zng-crash-{}", uuid.simple()));
+
                 match minidumper::Server::with_name(minidumper::SocketName::Path(&dump_channel)) {
                     Ok(mut s) => {
                         command.env(DUMP_CHANNEL, &dump_channel);
@@ -819,9 +850,12 @@ fn run_process(
         }
     }
 
+    let response_file = temp_dir.join(format!("zng-crash-rsp-{}", uuid.simple()));
+
     let mut app_process = command
         .env("RUST_BACKTRACE", "full")
         .env("CLICOLOR_FORCE", "1")
+        .env(RESPONSE_FILE, &response_file)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()?;
@@ -840,7 +874,10 @@ fn run_process(
         };
     }
 
-    Ok((status, stdout, stderr, dump_file))
+    let response = std::fs::read_to_string(&response_file).unwrap_or_default();
+    let _ = std::fs::remove_file(response_file);
+
+    Ok((status, stdout, stderr, response, dump_file))
 }
 struct MinidumpServerHandler {
     dump_file: PathBuf,

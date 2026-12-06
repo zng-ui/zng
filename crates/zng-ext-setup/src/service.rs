@@ -1,7 +1,7 @@
 #![allow(clippy::result_large_err)]
 
 use core::fmt;
-use std::{any::Any, collections::VecDeque, pin::Pin, sync::Arc};
+use std::{any::Any, collections::VecDeque, io::Write, pin::Pin, sync::Arc};
 
 use zng_app::{event::app_local, update::UPDATES};
 use zng_clone_move::clmv;
@@ -10,7 +10,10 @@ use zng_task::{Progress, parking_lot::Mutex};
 use zng_txt::Txt;
 use zng_var::{IntoVar, ResponderVar, ResponseVar, Var, VarEq, VarValue, const_var, response_var, var};
 
-use crate::task::{SetupTask, SetupTaskError, SetupTaskType, TaskTypeId};
+use crate::{
+    exit_code,
+    task::{SetupTask, SetupTaskError, SetupTaskType, TaskTypeId},
+};
 
 /// Setup service.
 ///
@@ -399,8 +402,6 @@ fn load<T: serde::de::DeserializeOwned>(file: &std::path::Path) -> std::io::Resu
 #[non_exhaustive]
 pub struct SetupError {
     /// Error associated with operation itself that affects all tasks.
-    ///
-    /// This is often [`SetupTaskError::CorruptedTaskData`] detected
     pub op_error: Option<SetupTaskError>,
 
     /// Errors associated with a task in the operation.
@@ -459,6 +460,45 @@ impl SetupError {
             SetupTaskError::CorruptedTaskData(Arc::new(CorruptedOpConfig(config_name))),
             SetupErrorState::Canceled,
         )
+    }
+
+    /// Gets the best [`exit_code`] given the error state.
+    ///
+    /// Note that if the setup app-process is built with `"crash_handler"` feature the
+    /// crash-handler will detect any error code as a crash, see [`exit`] source code for
+    /// how do avoid this.
+    ///
+    /// [`exit`]: Self::exit
+    pub fn exit_code(&self) -> i32 {
+        match &self.state {
+            SetupErrorState::Canceled => {
+                if self.op_error.is_none() && self.task_errors.is_empty() {
+                    exit_code::ERROR_INSTALL_USEREXIT
+                } else {
+                    exit_code::ERROR_INSTALL_FAILURE
+                }
+            }
+            SetupErrorState::PartialPrepareInstall => exit_code::ERROR_INSTALL_FAILURE,
+            SetupErrorState::PartialInstall { .. } | SetupErrorState::PartialUninstall => exit_code::ERROR_INSTALL_FAILURE,
+        }
+    }
+
+    /// Exit the process with [`exit_code`]
+    ///
+    /// [`exit_code`]: Self::exit_code
+    pub fn exit(&self) -> ! {
+        // can't call this function from here because it is feature gated
+        // zng::app::crash_handler::force_exit(self.exit_code())
+        let code = self.exit_code();
+        if let Ok(file) = std::env::var("ZNG_CRASH_RESPONSE") {
+            let file = std::path::PathBuf::from(file);
+            if file.is_absolute()
+                && let Ok(mut file) = std::fs::File::create(file)
+            {
+                let _ = file.write_fmt(format_args!("exit {code}"));
+            }
+        }
+        zng_env::exit(code)
     }
 }
 

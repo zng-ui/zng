@@ -29,3 +29,5 @@ pub use sfx_client::*;
 
 mod self_uninstall;
 pub use self_uninstall::*;
+
+pub mod exit_code;
