@@ -276,6 +276,16 @@ impl fmt::Display for CrashArgs {
     }
 }
 
+/// Terminates the current process and crash handler process with the specified exit code.
+///
+/// Unlike [`zng::env::exit`] this will signal the crash handler process to just exit with the same code.
+///
+/// [`zng::env::exit`]: https://zng-ui.github.io/doc/zng/env/fn.exit.html
+pub fn force_exit(code: i32) -> ! {
+    CrashArgs::write_rsp(format_args!("exit {code}"));
+    zng_env::exit(code)
+}
+
 /// Info about an app-process crash.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
