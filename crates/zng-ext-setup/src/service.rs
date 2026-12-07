@@ -41,11 +41,18 @@ impl SETUP {
         });
     }
 
-    /// Enqueue a new install operation that handles result.
+    /// Get the default file path for the self uninstaller config.
+    ///
+    /// This is `$install_location/uninstall.bin`.
+    pub fn default_su_path(&self, install_location: &std::path::Path) -> std::path::PathBuf {
+        install_location.join("uninstall.bin")
+    }
+
+    /// Enqueue a new install operation for .
     ///
     /// Thill will [`install`] and [`save`] uninstall data to an standard path.
     ///
-    /// The uninstall data is saved to `{install_location}/uninstall.bin`, the location is retrieved from
+    /// The uninstall data is saved to [`default_su_path`], the location is retrieved from
     /// the `RegisterUninstaller` data on Windows or [`ExtractTar`] data on Unix, install fails if the location cannot be retrieved
     /// from `config`.
     ///
@@ -58,6 +65,7 @@ impl SETUP {
     /// [`save`]: UninstallConfig::save
     /// [`ExtractTar`]: crate::task::ExtractTar
     /// [`uninstall_load`]: Self::uninstall_load
+    /// [`default_su_path`]: Self::default_su_path
     #[cfg(feature = "save")]
     pub fn install_save(
         &self,
@@ -148,10 +156,13 @@ impl SETUP {
         rsp
     }
 
-    /// Enqueue a new [`load`] and [`uninstall`] operation.
+    /// Enqueue a new [`load`] of [`default_su_path`] followed by an [`uninstall`] operation.
+    ///
+    /// Loads uninstall data from .
     ///
     /// [`load`]: UninstallConfig::load
     /// [`uninstall`]: Self::uninstall
+    /// [`default_su_path`]: Self::default_su_path
     #[cfg(feature = "save")]
     pub fn uninstall_load(&self, install_location: std::path::PathBuf) -> ResponseVar<Result<(), SetupError>> {
         let (r, rsp) = response_var();
@@ -686,9 +697,6 @@ impl Setup {
 }
 
 #[cfg(feature = "save")]
-const UNINSTALL_BIN: &str = "uninstall.bin";
-
-#[cfg(feature = "save")]
 async fn install_save(config: InstallConfig, update: Option<UninstallConfig>) -> Result<std::path::PathBuf, SetupError> {
     #[cfg(windows)]
     let install_path = match config.get::<crate::task::RegisterUninstaller>(None) {
@@ -710,7 +718,7 @@ async fn install_save(config: InstallConfig, update: Option<UninstallConfig>) ->
             ));
         }
     };
-    let uninstall_file = install_path.join(UNINSTALL_BIN);
+    let uninstall_file = SETUP.default_su_path(&install_path);
 
     let r = install(config, update).await;
     let (uninstall, mut r) = match r {
@@ -1048,7 +1056,7 @@ async fn commit_install(config: PreparedInstallConfig) -> Result<UninstallConfig
 
 #[cfg(feature = "save")]
 async fn uninstall_load(install_location: std::path::PathBuf) -> Result<(), SetupError> {
-    let bin = install_location.join(UNINSTALL_BIN);
+    let bin = SETUP.default_su_path(&install_location);
     let data = match UninstallConfig::load(bin.clone()).await {
         Ok(d) => d,
         Err(e) => return Err(SetupError::op_error(SetupTaskError::io(bin, e), SetupErrorState::Canceled)),
