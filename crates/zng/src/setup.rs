@@ -96,13 +96,13 @@
 //!     fn install_main() {
 //!         // connect if a valid SFX_ARGS is set.
 //!         let sfx = match SfxClient::connect_blocking() {
-//!             Ok(c) => PathBuf::from(c),
+//!             Ok(c) => c,
 //!             Err(e) => return assert!(e.is_no_sfx(), "{e}"),
 //!         };
 //!
 //!         // basic CLI parsing
 //!         let destination = match sfx.sfx_args().get(1) {
-//!             Some(d) => d.clone(),
+//!             Some(d) => PathBuf::from(d.clone()),
 //!             // print CLI help, SFX replicates all stdout/err
 //!             None => return println!("{} DESTINATION", sfx.sfx_args()[0]),
 //!         };
@@ -113,7 +113,7 @@
 //!             let mut install_cfg = InstallConfig::new();
 //!
 //!             // first task, extract TAR read from SFX
-//!             let extract_cfg = setup_task::ExtractTarConfig::from_sfx(sfx.deferred("data"), destination.clone());
+//!             let extract_cfg = setup_task::ExtractTarConfig::from_sfx(sfx.read_deferred("data"), destination.clone());
 //!             install_cfg.push::<setup_task::ExtractTar>("extract", extract_cfg);
 //!
 //!             // second task, copy installer exe because it is the app exe too
@@ -122,7 +122,7 @@
 //!             install_cfg.push::<setup_task::CopyCurrentExe>("", copy_exe_cfg);
 //!
 //!             // third task, register app exe as self uninstaller
-//!             let register_cfg = setup_task::RegisterUninstallerConfig::new_su(app_exe, vec![], vec![], destination);
+//!             let register_cfg = setup_task::RegisterUninstallerConfig::new_su(app_exe, destination);
 //!             install_cfg.push::<setup_task::RegisterUninstaller>("", register_cfg);
 //!
 //!             // install and save uninstaller data
@@ -144,7 +144,7 @@
 //!             // SETUP.register_task_type(..); // register any custom setup task
 //!
 //!             // load `UninstallConfig` and run uninstall
-//!             SETUP.uninstall_load(su.install_location()).wait_rsp().await.unwrap();
+//!             SETUP.uninstall_load(su.install_location().to_path_buf()).wait_rsp().await.unwrap();
 //!         });
 //!
 //!         zng::env::exit(0);
