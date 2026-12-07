@@ -34,18 +34,27 @@ impl SETUP {
             let mut sv = SETUP_SV.write();
             let id = (t.task_type_id)();
             if let Some(e) = sv.task_types.iter_mut().find(|t| (t.task_type_id)() == id) {
+                tracing::debug!("{id:?} was already registered, replaced");
                 *e = t;
             } else {
                 sv.task_types.push(t);
+                tracing::trace!("registered {id:?}");
             }
         });
     }
 
-    /// Enqueue a new install operation that handles result.
+    /// Get the default file path for the self uninstaller config.
+    ///
+    /// This is `$install_location/uninstall.bin`.
+    pub fn default_su_path(&self, install_location: &std::path::Path) -> std::path::PathBuf {
+        install_location.join("uninstall.bin")
+    }
+
+    /// Enqueue a new install operation for .
     ///
     /// Thill will [`install`] and [`save`] uninstall data to an standard path.
     ///
-    /// The uninstall data is saved to `{install_location}/uninstall.bin`, the location is retrieved from
+    /// The uninstall data is saved to [`default_su_path`], the location is retrieved from
     /// the `RegisterUninstaller` data on Windows or [`ExtractTar`] data on Unix, install fails if the location cannot be retrieved
     /// from `config`.
     ///
@@ -58,6 +67,7 @@ impl SETUP {
     /// [`save`]: UninstallConfig::save
     /// [`ExtractTar`]: crate::task::ExtractTar
     /// [`uninstall_load`]: Self::uninstall_load
+    /// [`default_su_path`]: Self::default_su_path
     #[cfg(feature = "save")]
     pub fn install_save(
         &self,
@@ -148,10 +158,13 @@ impl SETUP {
         rsp
     }
 
-    /// Enqueue a new [`load`] and [`uninstall`] operation.
+    /// Enqueue a new [`load`] of [`default_su_path`] followed by an [`uninstall`] operation.
+    ///
+    /// Loads uninstall data from .
     ///
     /// [`load`]: UninstallConfig::load
     /// [`uninstall`]: Self::uninstall
+    /// [`default_su_path`]: Self::default_su_path
     #[cfg(feature = "save")]
     pub fn uninstall_load(&self, install_location: std::path::PathBuf) -> ResponseVar<Result<(), SetupError>> {
         let (r, rsp) = response_var();
@@ -294,6 +307,11 @@ impl InstallConfig {
             }
         }
         None
+    }
+}
+impl fmt::Debug for InstallConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InstallConfig").field("tasks", &self.tasks).finish_non_exhaustive()
     }
 }
 
@@ -501,6 +519,21 @@ impl SetupError {
         zng_env::exit(code)
     }
 }
+impl fmt::Display for SetupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "setup error")?;
+        if let Some(e) = &self.op_error {
+            write!(f, "\n  op: {e}")?;
+        }
+        if self.task_errors.is_empty() {
+            write!(f, "\n  tasks: ")?;
+            for ((_, ty, name), e) in &self.task_errors {
+                write!(f, "\n    {:?}: {e}", (ty, name))?;
+            }
+        }
+        write!(f, "\n  state: {:?}", self.state)
+    }
+}
 
 /// Represents state of a setup operation that ended in a [`SetupError`].
 #[derive(Clone, PartialEq, Debug)]
@@ -686,9 +719,6 @@ impl Setup {
 }
 
 #[cfg(feature = "save")]
-const UNINSTALL_BIN: &str = "uninstall.bin";
-
-#[cfg(feature = "save")]
 async fn install_save(config: InstallConfig, update: Option<UninstallConfig>) -> Result<std::path::PathBuf, SetupError> {
     #[cfg(windows)]
     let install_path = match config.get::<crate::task::RegisterUninstaller>(None) {
@@ -710,7 +740,9 @@ async fn install_save(config: InstallConfig, update: Option<UninstallConfig>) ->
             ));
         }
     };
-    let uninstall_file = install_path.join(UNINSTALL_BIN);
+    let uninstall_file = SETUP.default_su_path(&install_path);
+
+    tracing::info!("install_save to `{}`", uninstall_file.display());
 
     let r = install(config, update).await;
     let (uninstall, mut r) = match r {
@@ -723,6 +755,7 @@ async fn install_save(config: InstallConfig, update: Option<UninstallConfig>) ->
     };
 
     if let Err(e) = uninstall.clone().save(uninstall_file.clone()).await {
+        tracing::error!("cannot save uninstall data, {e}");
         if let Err(re) = &mut r {
             std::debug_assert_matches!(&re.state, SetupErrorState::PartialInstall { .. });
             if let Some(re) = &mut re.op_error {
@@ -746,11 +779,29 @@ async fn install_save(config: InstallConfig, update: Option<UninstallConfig>) ->
 
 async fn install(config: InstallConfig, update: Option<UninstallConfig>) -> Result<UninstallConfig, SetupError> {
     let config = prepare_install(config, update).await?;
+    tracing::trace!("install prepared {config:?}");
     if SETUP_SV.read().cancel.get() {
-        cancel_prepared(config).await?;
-        Err(SetupError::canceled())
+        match cancel_prepared(config).await {
+            Ok(()) => {
+                tracing::debug!("cancel prepared");
+                Err(SetupError::canceled())
+            }
+            Err(e) => {
+                tracing::error!("cannot cancel prepared, {e}");
+                Err(e)
+            }
+        }
     } else {
-        commit_install(config).await
+        match commit_install(config).await {
+            Ok(cfg) => {
+                tracing::trace!("finished install {cfg:?}");
+                Ok(cfg)
+            }
+            Err(e) => {
+                tracing::error!("cannot commit install, {e}");
+                Err(e)
+            }
+        }
     }
 }
 
@@ -1048,23 +1099,36 @@ async fn commit_install(config: PreparedInstallConfig) -> Result<UninstallConfig
 
 #[cfg(feature = "save")]
 async fn uninstall_load(install_location: std::path::PathBuf) -> Result<(), SetupError> {
-    let bin = install_location.join(UNINSTALL_BIN);
-    let data = match UninstallConfig::load(bin.clone()).await {
+    let uninstall_file = SETUP.default_su_path(&install_location);
+    let data = match UninstallConfig::load(uninstall_file.clone()).await {
         Ok(d) => d,
-        Err(e) => return Err(SetupError::op_error(SetupTaskError::io(bin, e), SetupErrorState::Canceled)),
+        Err(e) => {
+            return Err(SetupError::op_error(
+                SetupTaskError::io(uninstall_file, e),
+                SetupErrorState::Canceled,
+            ));
+        }
     };
+
+    tracing::info!("uninstall_load from `{}`", uninstall_file.display());
+
     match uninstall(data).await {
         Ok(()) => {
             use std::io::ErrorKind;
-            if let Err(e) = zng_task::fs::remove_file(&bin).await
+            if let Err(e) = zng_task::fs::remove_file(&uninstall_file).await
                 && !matches!(e.kind(), ErrorKind::NotFound)
             {
-                return Err(SetupError::op_error(SetupTaskError::io(bin, e), SetupErrorState::PartialUninstall));
+                tracing::error!("cannot remove `{}`, {e}", uninstall_file.display());
+                return Err(SetupError::op_error(
+                    SetupTaskError::io(uninstall_file, e),
+                    SetupErrorState::PartialUninstall,
+                ));
             }
 
             if let Err(e) = zng_task::fs::remove_dir(&install_location).await
                 && !matches!(e.kind(), ErrorKind::NotFound | ErrorKind::DirectoryNotEmpty)
             {
+                tracing::error!("cannot remove empty `{}`, {e}", install_location.display());
                 return Err(SetupError::op_error(
                     SetupTaskError::io(install_location, e),
                     SetupErrorState::PartialUninstall,
@@ -1080,11 +1144,15 @@ async fn uninstall_load(install_location: std::path::PathBuf) -> Result<(), Setu
 async fn uninstall(config: UninstallConfig) -> Result<(), SetupError> {
     let config = validate_uninstall(config).await?;
 
+    tracing::trace!("uninstall valid {config:?}");
+
     let status = SETUP_SV.read().status.clone();
 
     let tasks_len = config.tasks.len();
     if tasks_len != config.cfg.len() {
-        return Err(SetupError::corrupted_op_config("UninstallConfig"));
+        let e = SetupError::corrupted_op_config("UninstallConfig");
+        tracing::error!("cannot uninstall, {e}");
+        return Err(e);
     }
 
     let mut errors = vec![];
@@ -1144,9 +1212,12 @@ async fn uninstall(config: UninstallConfig) -> Result<(), SetupError> {
                 s.task_progress = VarEq(const_var(Progress::complete()));
             }
         }));
+        tracing::trace!("finished uninstall");
         Ok(())
     } else {
-        Err(SetupError::task_errors(errors, SetupErrorState::PartialUninstall))
+        let e = SetupError::task_errors(errors, SetupErrorState::PartialUninstall);
+        tracing::error!("cannot uninstall, {e}");
+        Err(e)
     }
 }
 

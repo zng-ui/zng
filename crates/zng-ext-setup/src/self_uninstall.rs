@@ -75,6 +75,23 @@ impl SelfUninstallArgs {
         &self.args
     }
 }
+#[cfg(feature = "test_util")]
+impl SelfUninstallArgs {
+    /// Call this function before [`SelfUninstallArgs::parse`] to set fake data for testing.
+    pub fn setup_test(install_location: PathBuf, silent: bool, args: Vec<Txt>) {
+        let mut v = format!(
+            "--zng-self-uninstall-path\n{}{}",
+            install_location.display(),
+            if silent { "\n--zng-self-uninstall-silent" } else { "" }
+        );
+        for arg in args {
+            use std::fmt::Write as _;
+            write!(&mut v, "\n{arg}").unwrap();
+        }
+        // SAFETY: This is only used within the same process
+        unsafe { std::env::set_var("SELF_UNINSTALL_ARGS", v) };
+    }
+}
 
 #[cfg(any(windows, unix))]
 fn run_uninstaller(exe: PathBuf, args: String) {
