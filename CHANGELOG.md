@@ -4,6 +4,9 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+
+## 0.26.2
+
 * Add `zng::app::crash_handler::force_exit` to exit with an error code without triggering the crash handler.
 * Crash dialog process now does not use stdout to message the crash handler process.
 * Add `zng::setup::exit_code`.
