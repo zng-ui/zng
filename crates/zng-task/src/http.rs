@@ -437,7 +437,7 @@ impl Request {
     /// [`body`]: field@Request::body
     pub fn body_json<T: Serialize>(mut self, body: &T) -> Result<Self, Error> {
         if !self.headers.contains_key("Content-Type") {
-            self = self.header("Content-Type", "text/json; charset=utf-8")?;
+            self = self.header("Content-Type", "application/json; charset=utf-8")?;
         }
         let body = serde_json::to_vec(body)?;
         Ok(self.body(IpcBytes::from_vec_blocking(body)?))
@@ -850,7 +850,7 @@ impl fmt::Display for HttpError {
         if let Some(r) = self.status.canonical_reason() {
             write!(f, " {r}")?;
         }
-        if f.alternate() && self.body.is_empty() {
+        if f.alternate() && !self.body.is_empty() {
             for line in self.body.lines() {
                 write!(f, "\n   {line}")?;
             }

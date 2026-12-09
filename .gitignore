@@ -24,3 +24,4 @@ do
 **/pseudo*/*.ftl
 /zng-trace
 /zng-dhat
+crates/*/local

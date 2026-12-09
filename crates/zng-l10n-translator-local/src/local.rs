@@ -30,6 +30,7 @@ struct OpenAiRequest {
 pub async fn translate(
     url: String,
     model: String,
+    api_key: String,
     from_lang: Lang,
     to_lang: Lang,
     input: String,
@@ -78,7 +79,7 @@ CRITICAL SYNTAX RULES:
 
     let url = Uri::try_from(url)?;
 
-    let request = Request::new(Method::POST, url.clone()).body_json(&OpenAiRequest {
+    let mut request = Request::new(Method::POST, url.clone()).body_json(&OpenAiRequest {
         model,
         messages: vec![
             Message {
@@ -91,6 +92,9 @@ CRITICAL SYNTAX RULES:
             },
         ],
     })?;
+    if !api_key.is_empty() {
+        request = request.header("Authorization", format!("Bearer {api_key}"))?;
+    }
 
     let mut response = send(request).await?;
     response.error().await?;
