@@ -4,6 +4,9 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+* Implement support for local auth key for `zng-l10n-translator-local`.
+* Fix `Request::body_json` content type.
+* Fix `HttpError` alternate display not including body text.
 
 ## 0.26.2
 

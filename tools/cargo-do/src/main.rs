@@ -614,6 +614,7 @@ fn l10n(mut args: Vec<&str>) {
                 &args,
                 &[
                     ("ZNG_L10N_TRANSLATOR", translator_exe.as_str()),
+                    ("LOCAL_TRANSLATOR_LOCAL_ENV", "crates/zng-l10n-translator-local/local/.env"),
                     // ("LOCAL_TRANSLATOR_LLM_TEST", "on"),
                 ],
             );

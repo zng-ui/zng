@@ -7,6 +7,8 @@
 //!
 //! Optionally define `LOCAL_TRANSLATOR_LLM_MODEL`, is "llama" by default.
 //!
+//! Optionally define `LOCAL_TRANSLATOR_API_KEY` for authorization bearer header, is empty by default.
+//!
 //! # Crate
 //!
 #![doc = include_str!(concat!("../", std::env!("CARGO_PKG_README")))]
@@ -34,8 +36,12 @@ struct Cli {
         env = "LOCAL_TRANSLATOR_LLM_URL"
     )]
     url: String,
+
     #[arg(long, default_value = "llama", env = "LOCAL_TRANSLATOR_LLM_MODEL")]
     model: String,
+
+    #[arg(long, default_value = "", env = "LOCAL_TRANSLATOR_API_KEY")]
+    api_key: String,
 
     #[arg(long, action)]
     limits: bool,
@@ -50,6 +56,11 @@ macro_rules! fatal {
 }
 
 fn main() {
+    // cargo do sets LOCAL_TRANSLATOR_LOCAL_ENV=crates/zng-l10n-translator-local/local/.env
+    if let Ok(env) = std::env::var("LOCAL_TRANSLATOR_LOCAL_ENV") {
+        dotenvy::from_path(env).ok();
+    }
+
     let args = Cli::parse();
 
     if args.limits {
@@ -63,10 +74,17 @@ fn main() {
         fatal!("cannot read input, {e}");
     }
 
-    let task = local::translate(args.url, args.model, args.from_lang.unwrap(), args.to_lang.unwrap(), input);
+    let task = local::translate(
+        args.url,
+        args.model,
+        args.api_key,
+        args.from_lang.unwrap(),
+        args.to_lang.unwrap(),
+        input,
+    );
 
     match zng_task::block_on(task) {
         Ok(o) => std::io::stdout().write_all(o.as_bytes()).unwrap(),
-        Err(e) => fatal!("cannot translate, {e}"),
+        Err(e) => fatal!("cannot translate, {e:#}"),
     }
 }
