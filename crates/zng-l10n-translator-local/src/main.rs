@@ -58,7 +58,7 @@ macro_rules! fatal {
 fn main() {
     // cargo do sets LOCAL_TRANSLATOR_LOCAL_ENV=crates/zng-l10n-translator-local/local/.env
     if let Ok(env) = std::env::var("LOCAL_TRANSLATOR_LOCAL_ENV") {
-        dotenv::from_path(env).ok();
+        dotenvy::from_path(env).ok();
     }
 
     let args = Cli::parse();
