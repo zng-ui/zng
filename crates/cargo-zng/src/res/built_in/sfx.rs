@@ -145,6 +145,16 @@ pub(super) fn sfx() {
         warn!("ignoring icon, can only build for Windows on Windows");
         icon = None;
     }
+    if let Some(p) = &icon {
+        // `tmp` is not built relative to the workspace root, so icon path needs to be absolute
+        match dunce::canonicalize(p) {
+            Ok(p) => icon = Some(p),
+            Err(e) => {
+                warn!("cannot use icon, {e}");
+                icon = None;
+            }
+        }
+    }
 
     // write target-temp/Cargo.toml
     let cargo = sfx_cargo(icon.is_some());
