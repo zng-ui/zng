@@ -85,7 +85,7 @@ impl WizardCtx {
 ///
 /// Pages are built on demand, the [`Page`] value defines [`wgt_fn!`] builders
 /// that are used by wizard when the page needs to be instantiated.
-#[property(CHILD, widget_impl(Wizard))]
+#[property(CHILD, default(vec![]), widget_impl(Wizard))]
 pub fn pages(wgt: &mut WidgetBuilding, pages: impl IntoVar<Vec<Page>>) {
     let _ = pages;
     wgt.expect_property_capture();

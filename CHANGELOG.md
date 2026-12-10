@@ -4,6 +4,7 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+* Define default value for `Wizard:pages` property. Enables `when` only assigns.
 * Fix `cargo zng res --tool sfx` not finding icon defined with relative path.
 * Implement support for local auth key for `zng-l10n-translator-local`.
 * Fix `Request::body_json` content type.
