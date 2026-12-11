@@ -371,30 +371,36 @@ impl<'de> Deserialize<'de> for IpcFileHandle {
 #[cfg(all(ipc, windows))]
 fn duplicate_handle_for_process(process_id: u32, handle: usize) -> Option<usize> {
     unsafe {
-        use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
-        use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcess, PROCESS_DUP_HANDLE};
+        use windows::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
+        use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcess, PROCESS_DUP_HANDLE};
 
-        let target_process = OpenProcess(PROCESS_DUP_HANDLE, 0, process_id);
-        if !target_process.is_null() {
-            let mut target_handle: HANDLE = std::ptr::null_mut();
-            let success = DuplicateHandle(
+        let target_process = match OpenProcess(PROCESS_DUP_HANDLE, false, process_id) {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::error!("cannot open process for IpcFile handle duplication, {e}");
+                return None;
+            }
+        };
+        if !target_process.0.is_null() {
+            let mut target_handle: HANDLE = HANDLE(std::ptr::null_mut());
+            let result = DuplicateHandle(
                 GetCurrentProcess(),
-                handle as HANDLE,
+                HANDLE(handle as _),
                 target_process,
                 &mut target_handle,
                 0,
-                0,
+                false,
                 DUPLICATE_SAME_ACCESS,
             );
 
-            windows_sys::Win32::Foundation::CloseHandle(target_process);
+            windows::Win32::Foundation::CloseHandle(target_process).ok();
 
-            if success != 0 {
-                Some(target_handle as usize)
-            } else {
-                let error_code = windows_sys::Win32::Foundation::GetLastError();
-                tracing::error!("failed to duplicate IpcFile handle, error code: {error_code:x}");
-                None
+            match result {
+                Ok(()) => Some(target_handle.0 as usize),
+                Err(e) => {
+                    tracing::error!("failed to duplicate IpcFile handle, {e}");
+                    None
+                }
             }
         } else {
             tracing::error!("failed to connect to target process for IpcFile handle duplication");

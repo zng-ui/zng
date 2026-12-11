@@ -235,6 +235,7 @@ features = [
     "Win32_System_SystemServices",
     "Win32_System_Power",
     "Win32_System_Shutdown",
+    "Win32_System_Threading",
 ]
 [target.'cfg(windows)'.dependencies.windows]
 version = "0.62.2"
