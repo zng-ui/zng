@@ -99,7 +99,7 @@ pub use zng_env::init_built_res;
 ///
 /// ```toml
 /// [dependencies]
-/// zng = "0.26.2"
+/// zng = "0.26.3"
 ///
 /// [target.'cfg(windows)'.build-dependencies]
 /// zng-env = { version = "0.14.1", features = ["build_cli_com_proxy"] }
