@@ -872,7 +872,7 @@ pub mod windows {
         /// let file = OpenOptions::new()
         ///     .create(true)
         ///     .write(true)
-        ///     .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE)
+        ///     .custom_flags(windows::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE.0)
         ///     .open("foo.txt")
         ///     .await?;
         /// # std::io::Result::Ok(()) });
@@ -906,7 +906,7 @@ pub mod windows {
         /// let file = OpenOptions::new()
         ///     .write(true)
         ///     .create(true)
-        ///     .attributes(windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_HIDDEN)
+        ///     .attributes(windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_HIDDEN.0)
         ///     .open("foo.txt")
         ///     .await?;
         /// # std::io::Result::Ok(()) });
@@ -944,7 +944,7 @@ pub mod windows {
         /// let file = OpenOptions::new()
         ///     .write(true)
         ///     .create(true)
-        ///     .security_qos_flags(windows_sys::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION)
+        ///     .security_qos_flags(windows::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION.0)
         ///     .open(r"\\.\pipe\MyPipe")
         ///     .await?;
         /// # std::io::Result::Ok(()) });
