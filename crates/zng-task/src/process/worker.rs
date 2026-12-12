@@ -161,6 +161,7 @@ impl WorkerProcess {
     fn into_stderr(self, remove_ansi_csi: bool) -> Txt {
         match self {
             WorkerProcess::Std { stderr_tap, .. } => stderr_tap.into_txt_blocking(remove_ansi_csi),
+            #[cfg(windows)]
             WorkerProcess::WindowsElevated { .. } => "<cannot read stderr from elevated>".into(),
         }
     }
