@@ -70,16 +70,17 @@ enum SvgData {
 }
 fn load_render(max_decoded_len: ByteLength, data: SvgData, downscale: Option<ImageDownscaleMode>) -> ImageSource {
     let options = resvg::usvg::Options::default();
+    let resolvers = resvg::usvg::Resolvers::default();
 
     let tree = match data {
         SvgData::Raw(data) => match data.read_to_bytes_blocking() {
-            Ok(data) => resvg::usvg::Tree::from_data(&data, &options),
+            Ok(data) => resvg::usvg::Tree::from_data(&data, &options, &resolvers),
             Err(e) => {
                 tracing::error!("cannot read svg image data, {e}");
                 Err(resvg::usvg::Error::NotAnUtf8Str) // no custom error branch
             }
         },
-        SvgData::Str(data) => resvg::usvg::Tree::from_str(&data, &options),
+        SvgData::Str(data) => resvg::usvg::Tree::from_str(&data, &options, &resolvers),
     };
     match tree {
         Ok(tree) => {
