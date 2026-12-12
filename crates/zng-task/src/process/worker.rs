@@ -3,9 +3,10 @@
 //! This module defines a worker process that can run tasks in a separate process instance.
 //!
 //! Each worker process can run multiple tasks in parallel, the worker type is [`Worker`]. Note that this module does not offer a fork
-//! implementation, the worker processes begin from the start state. The primary use of process tasks is to make otherwise fatal tasks
-//! recoverable, if the task calls unsafe code or code that can potentially terminate the entire process it should run using a [`Worker`].
-//! If you only want to recover from panics in safe code consider using [`task::run_catch`] or [`task::wait_catch`] instead.
+//! implementation, the worker processes begin from the start state.
+//!
+//! You can use worker tasks to isolate code that potentially terminates the process, or to run tasks elevated as administrator on Windows.
+//! Note that you only want to recover from panics in safe code consider using [`task::run_catch`] or [`task::wait_catch`] instead.
 //!
 //! You can send [IPC channel] endpoints in the task request messages, this can be useful for implementing progress reporting,
 //! you can also send [`IpcBytes`] to efficiently share large byte blobs with the worker process.
@@ -95,7 +96,7 @@ use zng_unit::TimeUnits as _;
 
 use crate::{
     TaskPanicError,
-    channel::{self, ChannelError, IpcReceiver, IpcSender, IpcValue, NamedIpcSender},
+    channel::{self, ChannelError, IpcReceiver, IpcSender, IpcValue, NamedIpcReceiver, NamedIpcSender},
     process::tap::{StderrTap, contains_ansi_csi, remove_ansi_csi},
 };
 
@@ -113,27 +114,71 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Represents a running worker process.
 pub struct Worker<I: IpcValue, O: IpcValue> {
-    running: Option<(std::thread::JoinHandle<()>, std::process::Child, StderrTap)>,
+    running: Option<(std::thread::JoinHandle<()>, WorkerProcess)>,
 
-    sender: IpcSender<(RequestId, Request<I>)>,
+    sender: IpcSender<Request<I>>,
     requests: Arc<Mutex<IdMap<RequestId, channel::Sender<O>>>>,
 
     _p: PhantomData<fn(I) -> O>,
 
     crash: Option<WorkerCrashError>,
 }
+enum WorkerProcess {
+    Std {
+        worker: std::process::Child,
+        stderr_tap: StderrTap,
+    },
+    #[cfg(windows)]
+    WindowsElevated { handle: usize },
+}
+impl WorkerProcess {
+    /// Some code means worker exited.
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        match self {
+            WorkerProcess::Std { worker, .. } => worker.try_wait(),
+            #[cfg(windows)]
+            WorkerProcess::WindowsElevated { handle } => Ok(windows_impl::try_wait(*handle, 50)?),
+        }
+    }
+
+    fn kill_wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        match self {
+            WorkerProcess::Std { worker, .. } => {
+                worker.kill()?;
+                worker.wait()
+            }
+            #[cfg(windows)]
+            WorkerProcess::WindowsElevated { handle } => match windows_impl::try_wait(*handle, 10000)? {
+                Some(s) => Ok(s),
+                None => Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "cannot kill elevated process and it did not exit after 1s",
+                )),
+            },
+        }
+    }
+
+    fn into_stderr(self, remove_ansi_csi: bool) -> Txt {
+        match self {
+            WorkerProcess::Std { stderr_tap, .. } => stderr_tap.into_txt_blocking(remove_ansi_csi),
+            #[cfg(windows)]
+            WorkerProcess::WindowsElevated { .. } => "<cannot read stderr from elevated>".into(),
+        }
+    }
+}
+
 impl<I: IpcValue, O: IpcValue> Worker<I, O> {
     /// Start a worker process implemented in the current executable.
     ///
     /// Note that the current process must call [`run_worker`] at startup to actually work.
     /// You can use [`zng_env::on_process_start!`] to inject startup code.
     pub async fn start(worker_name: impl Into<Txt>) -> std::io::Result<Self> {
-        Self::start_impl(worker_name.into(), std::env::current_exe()?, &[], &[]).await
+        Self::start_impl(worker_name.into(), std::env::current_exe()?, &[], &[], false).await
     }
 
     /// Start a worker process implemented in the current executable with custom env vars and args.
     pub async fn start_with(worker_name: impl Into<Txt>, env_vars: &[(&str, &str)], args: &[&str]) -> std::io::Result<Self> {
-        Self::start_impl(worker_name.into(), std::env::current_exe()?, env_vars, args).await
+        Self::start_impl(worker_name.into(), std::env::current_exe()?, env_vars, args, false).await
     }
 
     /// Start a worker process implemented in another executable with custom env vars and args.
@@ -143,28 +188,110 @@ impl<I: IpcValue, O: IpcValue> Worker<I, O> {
         env_vars: &[(&str, &str)],
         args: &[&str],
     ) -> std::io::Result<Self> {
-        Self::start_impl(worker_name.into(), worker_exe.into(), env_vars, args).await
+        Self::start_impl(worker_name.into(), worker_exe.into(), env_vars, args, false).await
+    }
+}
+/// Functions that start the worker process as administrator on Windows.
+///
+/// Note that when the app-process is already running elevated theses functions simply redirect to the normal `start`, `start_with` and
+/// `start_other`.
+///
+/// ## Limitations
+///
+/// The input type `I` must not contains IPC resources (channels, `IpcBytes`), transferring these objects
+/// requires cloning system handles into the worker-process from the app-process, that will fail with access denied.
+/// The output type `O` could in principle contain IPC resources, but currently this panics, this might be solved upstream in the
+/// `ipc-channel` crate (last reviewed v0.23.2).
+///
+/// You can use named channels as a workaround, create a channel in any side and send only the name, connect on the other side,
+/// named channels work reliably across the privilege boundary. A workaround for `IpcBytes` is sending a cloned `Vec<u8>`, or if the payload is too
+/// big, saving to a temporary file and sending only the file path, if your security constrains allow it.
+#[cfg(windows)]
+impl<I: IpcValue, O: IpcValue> Worker<I, O> {
+    /// Start a worker process with administrator rights.
+    ///
+    /// Apart from requesting admin rights this worker will behave like [`start`].
+    ///
+    /// [`start`]: Self::start
+    pub async fn start_elevated(worker_name: impl Into<Txt>) -> std::io::Result<Self> {
+        Self::start_impl(worker_name.into(), std::env::current_exe()?, &[], &[], true).await
     }
 
-    async fn start_impl(worker_name: Txt, exe: PathBuf, env_vars: &[(&str, &str)], args: &[&str]) -> std::io::Result<Self> {
-        let chan_sender = NamedIpcSender::<WorkerInit<I, O>>::new()?;
+    /// Start a worker process with administrator rights, custom env vars and args.
+    ///
+    /// Note that only `env_vars` are set on the elevated worker process, the system does not copy variables set on the current process
+    /// to the worker process, unless the current process is already running as administrator. The `env_vars` are set on the worker process
+    /// after the initial worker channels are connected.
+    ///
+    /// Apart from env vars restrictions and requesting admin rights this worker will behave like [`start_with`].
+    ///
+    /// [`start_with`]: Self::start_with
+    pub async fn start_with_elevated(worker_name: impl Into<Txt>, env_vars: &[(&str, &str)], args: &[&str]) -> std::io::Result<Self> {
+        Self::start_impl(worker_name.into(), std::env::current_exe()?, env_vars, args, true).await
+    }
 
-        let mut worker = std::process::Command::new(dunce::canonicalize(exe)?);
-        for (key, value) in env_vars {
-            worker.env(key, value);
-        }
-        for arg in args {
-            worker.arg(arg);
-        }
-        worker
-            .env(WORKER_VERSION, crate::process::worker::VERSION)
-            .env(WORKER_SERVER, chan_sender.name())
-            .env(WORKER_NAME, worker_name)
-            .env("RUST_BACKTRACE", "full");
+    /// Start a custom worker process with administrator rights.
+    ///
+    /// The same `env_vars` restrictions documented in `start_with_elevated` apply here.
+    pub async fn start_other_elevated(
+        worker_name: impl Into<Txt>,
+        worker_exe: impl Into<PathBuf>,
+        env_vars: &[(&str, &str)],
+        args: &[&str],
+    ) -> std::io::Result<Self> {
+        Self::start_impl(worker_name.into(), worker_exe.into(), env_vars, args, true).await
+    }
+}
+impl<I: IpcValue, O: IpcValue> Worker<I, O> {
+    async fn start_impl(worker_name: Txt, exe: PathBuf, env_vars: &[(&str, &str)], args: &[&str], elevate: bool) -> std::io::Result<Self> {
+        let exe = dunce::canonicalize(exe)?;
 
-        worker.stderr(Stdio::piped());
+        // use two named channels instead of a single temporary one that sends channels
+        // because elevated workers can only connect with named channels
+        let request_sender = NamedIpcSender::<Request<I>>::new()?;
+        let response_receiver = NamedIpcReceiver::<Response<O>>::new()?;
 
-        let mut worker = blocking::unblock(move || worker.spawn()).await?;
+        let server_names = format!("{}-zng-worker-{}", request_sender.name(), response_receiver.name());
+
+        // in !elevate runs these vars and `env_vars` are set on the std Command
+        // in elevate these vars are written to `init_vars_path` and `env_vars` is send over channel
+        //  to avoid potentially writing secrets to disk
+        let worker_env_vars = &[
+            (WORKER_VERSION, crate::process::worker::VERSION),
+            (WORKER_SERVER, server_names.as_str()),
+            (WORKER_NAME, worker_name.as_str()),
+        ];
+
+        #[cfg(windows)]
+        let elevate = elevate && windows_impl::is_running_as_admin() != Ok(true);
+
+        let (mut worker, elevated_env_vars) = if elevate {
+            #[cfg(windows)]
+            {
+                let init_file = windows_impl::write_init_vars(worker_env_vars)?;
+                let handle = windows_impl::spawn_elevated_worker(exe, args).await?;
+                windows_impl::commit_init_vars(init_file, handle)?;
+                let env_vars = env_vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+                (WorkerProcess::WindowsElevated { handle }, env_vars)
+            }
+            #[cfg(not(windows))]
+            unreachable!();
+        } else {
+            let mut worker = std::process::Command::new(exe);
+            for (key, value) in env_vars.iter().chain(worker_env_vars) {
+                worker.env(key, value);
+            }
+            for arg in args {
+                worker.arg(arg);
+            }
+
+            worker.stderr(Stdio::piped());
+
+            let mut worker = blocking::unblock(move || worker.spawn()).await?;
+
+            let stderr_tap = StderrTap::new_blocking(worker.stderr.take().unwrap());
+            (WorkerProcess::Std { worker, stderr_tap }, vec![])
+        };
 
         let timeout = match std::env::var(WORKER_TIMEOUT) {
             Ok(t) if !t.is_empty() => match t.parse::<u64>() {
@@ -177,26 +304,53 @@ impl<I: IpcValue, O: IpcValue> Worker<I, O> {
             _ => 10,
         };
 
-        let (request_sender, mut response_receiver) = match Self::connect_worker(chan_sender, timeout).await {
-            Ok(r) => r,
-            Err(ce) => {
-                let cleanup = blocking::unblock(move || {
-                    worker.kill()?;
-                    worker.wait()
-                });
-                match cleanup.await {
-                    Ok(status) => {
-                        let code = status.code().unwrap_or(0);
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::TimedOut,
-                            format!("worker process did not connect in {timeout}s\nworker exit code: {code}\nchannel error: {ce}"),
-                        ));
+        let mut request_sender = request_sender.connect_deadline(timeout.secs()).await;
+        let mut response_receiver = if let Err(e) = &request_sender {
+            Err(e.clone())
+        } else {
+            response_receiver.connect_deadline(timeout.secs()).await
+        };
+
+        // elevated connection may need to set env vars, take opportunity to test/warmup the channels
+        // as channels across privilege boundaries have, this way if it will fail at least it
+        // fails immediately
+        if elevate
+            && let Ok(s) = &mut request_sender
+            && let Ok(r) = &mut response_receiver
+        {
+            if let Err(e) = s.send_blocking(Request::SetElevatedEnv(elevated_env_vars)) {
+                request_sender = Err(e);
+            } else {
+                match r.recv_deadline(timeout.secs()).await {
+                    Ok(r) => match r {
+                        Response::SetElevatedEnv => {}
+                        _ => panic!("unexpected init response"),
+                    },
+                    Err(e) => response_receiver = Err(e),
+                }
+            }
+        }
+
+        let (request_sender, mut response_receiver) = match (request_sender, response_receiver) {
+            (Ok(s), Ok(r)) => (s, r),
+            (Err(ce), _) | (_, Err(ce)) => {
+                let cleanup = blocking::unblock(move || worker.kill_wait()).await;
+                let cleanup = match cleanup {
+                    Ok(c) => format!("\nworker exit code: {c:?}"),
+                    Err(e) => format!("\ncannot kill worker process, {e}"),
+                };
+                match ce {
+                    ChannelError::Disconnected { cause } => {
+                        let cause = match cause {
+                            Some(c) => format!(", {c}"),
+                            None => String::new(),
+                        };
+                        let msg = format!("worker process disconnected{cause}{cleanup}");
+                        return Err(std::io::Error::new(std::io::ErrorKind::ConnectionRefused, msg));
                     }
-                    Err(e) => {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::TimedOut,
-                            format!("worker process did not connect in {timeout}s\ncannot kill worker process, {e}\nchannel error: {ce}"),
-                        ));
+                    ChannelError::Timeout => {
+                        let msg = format!("worker process did not connect in {timeout}s{cleanup}");
+                        return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, msg));
                     }
                 }
             }
@@ -209,12 +363,10 @@ impl<I: IpcValue, O: IpcValue> Worker<I, O> {
             .spawn(clmv!(requests, || {
                 loop {
                     match response_receiver.recv_blocking() {
-                        Ok((id, r)) => match requests.lock().remove(&id) {
-                            Some(s) => match r {
-                                Response::Out(r) => {
-                                    let _ = s.send_blocking(r);
-                                }
-                            },
+                        Ok(Response::Out(id, r)) => match requests.lock().remove(&id) {
+                            Some(s) => {
+                                let _ = s.send_blocking(r);
+                            }
                             None => tracing::error!("worker responded to unknown request #{}", id.sequential()),
                         },
                         Err(e) => match e {
@@ -227,49 +379,50 @@ impl<I: IpcValue, O: IpcValue> Worker<I, O> {
                                 break;
                             }
                         },
+                        Ok(Response::SetElevatedEnv) => panic!("unexpected response"),
                     }
                 }
             }))
             .expect("failed to spawn thread");
 
-        let stderr_tap = StderrTap::new_blocking(worker.stderr.take().unwrap());
-
         Ok(Self {
-            running: Some((receiver, worker, stderr_tap)),
+            running: Some((receiver, worker)),
             sender: request_sender,
             _p: PhantomData,
             crash: None,
             requests,
         })
     }
-    async fn connect_worker(
-        chan_sender: NamedIpcSender<WorkerInit<I, O>>,
-        timeout: u64,
-    ) -> Result<(IpcSender<(RequestId, Request<I>)>, IpcReceiver<(RequestId, Response<O>)>), ChannelError> {
-        let mut chan_sender = chan_sender.connect_deadline(timeout.secs()).await?;
 
-        let (request_sender, request_receiver) =
-            channel::ipc_unbounded::<(RequestId, Request<I>)>().map_err(ChannelError::disconnected_by)?;
-        let (response_sender, response_receiver) =
-            channel::ipc_unbounded::<(RequestId, Response<O>)>().map_err(ChannelError::disconnected_by)?;
-
-        chan_sender.send_blocking((request_receiver, response_sender))?;
-
-        Ok((request_sender, response_receiver))
-    }
-
-    /// Awaits current tasks and kills the worker process.
+    /// Awaits current tasks and shutdown or kill the worker process.
     pub async fn shutdown(mut self) -> std::io::Result<()> {
-        if let Some((receiver, mut worker, _)) = self.running.take() {
+        if let Some((receiver, mut worker)) = self.running.take() {
             while !self.requests.lock().is_empty() {
                 crate::deadline(100.ms()).await;
             }
-            let r = blocking::unblock(move || {
-                worker.kill()?;
-                worker.wait()?;
-                Ok(())
-            })
-            .await;
+            let _ = self.sender.send_blocking(Request::Shutdown);
+
+            // wait graceful shutdown for 2s
+            let mut r = None;
+            for _ in 0..20 {
+                crate::deadline(100.ms()).await;
+                match worker.try_wait() {
+                    Ok(Some(c)) => {
+                        r = Some(Ok(c));
+                        break;
+                    }
+                    Ok(None) => continue,
+                    Err(e) => {
+                        r = Some(Err(e));
+                        break;
+                    }
+                }
+            }
+            // force shutdown
+            let r = match r {
+                Some(r) => r,
+                None => blocking::unblock(move || worker.kill_wait()).await,
+            };
 
             match crate::with_deadline(blocking::unblock(move || receiver.join()), 1.secs()).await {
                 Ok(r) => {
@@ -288,18 +441,21 @@ impl<I: IpcValue, O: IpcValue> Worker<I, O> {
                     }
                 }
             }
-            r
-        } else {
-            Ok(())
+
+            let code = r?;
+            if !code.success() {
+                tracing::error!("worker process exited with error {code:?}");
+            }
         }
+        Ok(())
     }
 
     /// Run a task in a free worker process thread.
     pub fn run(&mut self, input: I) -> impl Future<Output = Result<O, RunError>> + Send + 'static {
-        self.run_request(Request::Run(input))
+        self.run_request(input)
     }
 
-    fn run_request(&mut self, request: Request<I>) -> Pin<Box<dyn Future<Output = Result<O, RunError>> + Send + 'static>> {
+    fn run_request(&mut self, request: I) -> Pin<Box<dyn Future<Output = Result<O, RunError>> + Send + 'static>> {
         if self.crash_error().is_some() {
             return Box::pin(std::future::ready(Err(RunError::Disconnected)));
         }
@@ -309,11 +465,11 @@ impl<I: IpcValue, O: IpcValue> Worker<I, O> {
 
         let requests = self.requests.clone();
         requests.lock().insert(id, sx);
-        let mut sender = self.sender.clone();
-        let send_r = blocking::unblock(move || sender.send_blocking((id, request)));
+
+        let send_r = self.sender.send_blocking(Request::Run(id, request));
 
         Box::pin(async move {
-            if let Err(e) = send_r.await {
+            if let Err(e) = send_r {
                 tracing::error!("cannot send request, {e}");
                 requests.lock().remove(&id);
                 return Err(RunError::Other(Arc::new(e)));
@@ -341,10 +497,10 @@ impl<I: IpcValue, O: IpcValue> Worker<I, O> {
     ///
     /// The worker cannot be used if this is set, run requests will immediately disconnect.
     pub fn crash_error(&mut self) -> Option<&WorkerCrashError> {
-        if let Some((t, _, _)) = &self.running
+        if let Some((t, _)) = &self.running
             && t.is_finished()
         {
-            let (t, mut p, stderr) = self.running.take().unwrap();
+            let (t, mut p) = self.running.take().unwrap();
 
             if let Err(e) = t.join() {
                 tracing::error!(
@@ -353,19 +509,31 @@ impl<I: IpcValue, O: IpcValue> Worker<I, O> {
                 );
             }
 
-            if let Err(e) = p.kill() {
-                tracing::error!("error killing worker process after receiver exit, {e}");
-            }
-
-            match p.wait() {
-                Ok(o) => {
-                    self.crash = Some(WorkerCrashError {
-                        status: o,
-                        stderr: stderr.into_txt_blocking(false),
-                    });
+            let code = match p.kill_wait() {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::error!("error killing worker process after receiver exit, {e}");
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::process::ExitStatusExt;
+                        std::process::ExitStatus::from_raw(-1)
+                    }
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::process::ExitStatusExt as _;
+                        std::process::ExitStatus::from_raw(u32::MAX)
+                    }
+                    #[cfg(not(any(unix, windows)))]
+                    {
+                        std::process::ExitStatus::default()
+                    }
                 }
-                Err(e) => tracing::error!("error reading crashed worker output, {e}"),
-            }
+            };
+
+            self.crash = Some(WorkerCrashError {
+                status: code,
+                stderr: p.into_stderr(false),
+            });
         }
 
         self.crash.as_ref()
@@ -373,11 +541,11 @@ impl<I: IpcValue, O: IpcValue> Worker<I, O> {
 }
 impl<I: IpcValue, O: IpcValue> Drop for Worker<I, O> {
     fn drop(&mut self) {
-        if let Some((receiver, mut process, _)) = self.running.take() {
+        if let Some((receiver, mut process)) = self.running.take() {
             if !receiver.is_finished() {
                 tracing::error!("dropped worker without shutdown");
             }
-            if let Err(e) = process.kill() {
+            if let Err(e) = process.kill_wait() {
                 tracing::error!("failed to kill worker process on drop, {e}");
             }
         }
@@ -395,25 +563,36 @@ where
     F: Future<Output = O> + Send + 'static,
 {
     let name = worker_name.into();
-    if let Some(server_name) = run_worker_server(&name) {
+    if let Some((request_channel, response_channel)) = run_worker_server(&name) {
+        // SAFETY: the process is just initing
+        unsafe { std::env::set_var("RUST_BACKTRACE", "full") };
+
         zng_env::init_process_name(zng_txt::formatx!("worker-process ({name}, {})", std::process::id()));
 
-        let mut chan_recv = IpcReceiver::<WorkerInit<I, O>>::connect(server_name)
-            .unwrap_or_else(|e| panic!("failed to connect to '{name}' init channel, {e}"));
-
-        let (mut request_receiver, response_sender) = chan_recv
-            .recv_blocking()
-            .unwrap_or_else(|e| panic!("failed to connect initial channels, {e}"));
+        let mut request_receiver =
+            IpcReceiver::connect(request_channel).unwrap_or_else(|e| panic!("failed to connect to '{name}' init channel, {e}"));
+        let mut response_sender =
+            IpcSender::connect(response_channel).unwrap_or_else(|e| panic!("failed to connect to '{name}' init channel, {e}"));
 
         let handler = Arc::new(handler);
 
         loop {
             match request_receiver.recv_blocking() {
-                Ok((id, input)) => match input {
-                    Request::Run(r) => crate::spawn(async_clmv!(handler, mut response_sender, {
+                Ok(request) => match request {
+                    Request::Run(id, r) => crate::spawn(async_clmv!(handler, mut response_sender, {
                         let output = handler(RequestArgs { request: r }).await;
-                        let _ = response_sender.send_blocking((id, Response::Out(output)));
+                        let _ = response_sender.send_blocking(Response::Out(id, output));
                     })),
+                    Request::SetElevatedEnv(vars) => {
+                        for (key, value) in vars {
+                            // SAFETY: SetElevatedEnv is called before any task runs
+                            unsafe {
+                                std::env::set_var(key, value);
+                            }
+                        }
+                        let _ = response_sender.send_blocking(Response::SetElevatedEnv);
+                    }
+                    Request::Shutdown => break,
                 },
                 Err(e) => match e {
                     ChannelError::Disconnected { cause } => {
@@ -431,7 +610,7 @@ where
         zng_env::exit(0);
     }
 }
-fn run_worker_server(worker_name: &str) -> Option<String> {
+fn run_worker_server(worker_name: &str) -> Option<(String, String)> {
     if let Ok(w_name) = std::env::var(WORKER_NAME)
         && let Ok(version) = std::env::var(WORKER_VERSION)
         && let Ok(server_name) = std::env::var(WORKER_SERVER)
@@ -444,8 +623,20 @@ fn run_worker_server(worker_name: &str) -> Option<String> {
             zng_env::exit(i32::from_le_bytes(*b"vapi"));
         }
 
-        Some(server_name)
+        if let Some((s, r)) = server_name.split_once("-zng-worker-") {
+            Some((s.to_owned(), r.to_owned()))
+        } else {
+            eprintln!("worker '{worker_name}' has invalid server name");
+            zng_env::exit(i32::from_le_bytes(*b"vapi"));
+        }
     } else {
+        #[cfg(windows)]
+        if let Ok(true) = windows_impl::is_running_as_admin()
+            && let Ok(true) = windows_impl::take_init_vars()
+        {
+            return run_worker_server(worker_name);
+        }
+
         None
     }
 }
@@ -514,29 +705,283 @@ impl WorkerCrashError {
         }
     }
 }
+/// Alternate displays the `stderr` too.
 impl fmt::Display for WorkerCrashError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{:?}", self.status)
+        write!(f, "worker process crashed, exit code: {:?}", self.status)?;
+        if f.alternate() {
+            write!(f, "\nstderr:\n{}", self.stderr)?;
+        }
+        Ok(())
     }
 }
 impl std::error::Error for WorkerCrashError {}
 
 #[derive(serde::Serialize, serde::Deserialize)]
 enum Request<I> {
-    Run(I),
+    Run(RequestId, I),
+    // this is always send to test the channel
+    SetElevatedEnv(Vec<(String, String)>),
+    Shutdown,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
 enum Response<O> {
-    Out(O),
+    Out(RequestId, O),
+    // response to test the channel
+    SetElevatedEnv,
 }
-
-type WorkerInit<I, O> = (
-    channel::IpcReceiver<(RequestId, Request<I>)>,
-    channel::IpcSender<(RequestId, Response<O>)>,
-);
 
 zng_unique_id::unique_id_64! {
     #[derive(serde::Serialize, serde::Deserialize)]
     struct RequestId;
+}
+
+#[cfg(windows)]
+mod windows_impl {
+    use std::ffi::{OsStr, c_void};
+    use std::io::{BufRead, Write};
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::process::ExitStatusExt as _;
+    use std::path::PathBuf;
+    use std::process::ExitStatus;
+
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, WAIT_OBJECT_0};
+    use windows::Win32::Security;
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::System::Threading::{GetCurrentProcess, GetExitCodeProcess, GetProcessId, OpenProcessToken, WaitForSingleObject};
+    use windows::Win32::UI::Shell::{
+        FOLDERID_ProgramData, KF_FLAG_CREATE, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, SHGetKnownFolderPath, ShellExecuteExW,
+    };
+    use windows::core::{PCWSTR, Result as WinResult};
+    use windows_core::Error;
+
+    /// Checks whether the current process token is elevated.
+    pub fn is_running_as_admin() -> WinResult<bool> {
+        unsafe {
+            let h_process = GetCurrentProcess();
+            let mut h_token = HANDLE::default();
+            OpenProcessToken(h_process, Security::TOKEN_QUERY, &mut h_token)?;
+
+            let mut ret_len: u32 = 0;
+            let mut token_info: Security::TOKEN_ELEVATION = std::mem::zeroed();
+            let res = Security::GetTokenInformation(
+                h_token,
+                Security::TokenElevation,
+                Some(std::ptr::addr_of_mut!(token_info).cast::<c_void>()),
+                size_of::<Security::TOKEN_ELEVATION>() as u32,
+                &mut ret_len,
+            );
+            let _ = CloseHandle(h_token);
+            res?;
+
+            Ok(token_info.TokenIsElevated != 0)
+        }
+    }
+
+    /// Spawns the worker elevated via `runas` with only non-secret CLI arguments
+    /// (such as the IPC channel name).
+    pub async fn spawn_elevated_worker(exe_path: PathBuf, args: &[&str]) -> std::io::Result<usize> {
+        let mut params_str = String::new();
+        let mut sep = "";
+        for arg in args {
+            params_str.push_str(sep);
+            escape_windows_arg(arg, &mut params_str);
+            sep = " ";
+        }
+
+        blocking::unblock(move || {
+            let verb = to_wide("runas");
+            let file = to_wide(&exe_path);
+            let params = to_wide(&params_str);
+
+            let mut sei = SHELLEXECUTEINFOW {
+                cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+                fMask: SEE_MASK_NOCLOSEPROCESS,
+                hwnd: HWND::default(),
+                lpVerb: PCWSTR::from_raw(verb.as_ptr()),
+                lpFile: PCWSTR::from_raw(file.as_ptr()),
+                lpParameters: PCWSTR::from_raw(params.as_ptr()),
+                lpDirectory: PCWSTR::null(),
+                nShow: 0,
+                hInstApp: Default::default(),
+                lpIDList: core::ptr::null_mut(),
+                lpClass: PCWSTR::null(),
+                hkeyClass: windows::Win32::System::Registry::HKEY::default(),
+                dwHotKey: 0,
+                Anonymous: Default::default(),
+                hProcess: HANDLE::default(),
+            };
+
+            // SAFETY: `verb`, `file`, and `params` remain alive for the duration of `ShellExecuteExW`.
+            unsafe { ShellExecuteExW(&mut sei) }?;
+
+            if sei.hProcess.is_invalid() || sei.hProcess.0.is_null() {
+                return Err(std::io::Error::other(
+                    "ShellExecuteExW succeeded without returning a process handle",
+                ));
+            }
+
+            Ok(sei.hProcess.0 as usize)
+        })
+        .await
+    }
+
+    pub fn try_wait(handle: usize, deadline_ms: u32) -> WinResult<Option<ExitStatus>> {
+        let h_process = HANDLE(handle as _);
+        let wait_result = unsafe { WaitForSingleObject(h_process, deadline_ms) };
+        if wait_result != WAIT_OBJECT_0 {
+            return Ok(None);
+        }
+
+        let mut exit_code: u32 = 0;
+        let res = unsafe { GetExitCodeProcess(h_process, &mut exit_code) };
+
+        // SAFETY: `h_process` is only closed once the process has signaled completion and exit code is read.
+        unsafe {
+            let _ = CloseHandle(h_process);
+        }
+        res?;
+
+        Ok(Some(ExitStatus::from_raw(exit_code)))
+    }
+
+    fn to_wide(s: impl AsRef<OsStr>) -> Vec<u16> {
+        s.as_ref().encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    fn escape_windows_arg(arg: &str, out: &mut String) {
+        let needs_quotes = arg.is_empty() || arg.contains([' ', '\t', '"']);
+
+        if !needs_quotes {
+            out.push_str(arg);
+            return;
+        }
+
+        out.push('"');
+        let mut backslashes = 0;
+
+        for ch in arg.chars() {
+            match ch {
+                '\\' => {
+                    backslashes += 1;
+                }
+                '"' => {
+                    for _ in 0..(backslashes * 2 + 1) {
+                        out.push('\\');
+                    }
+                    out.push('"');
+                    backslashes = 0;
+                }
+                _ => {
+                    for _ in 0..backslashes {
+                        out.push('\\');
+                    }
+                    backslashes = 0;
+                    out.push(ch);
+                }
+            }
+        }
+
+        for _ in 0..(backslashes * 2) {
+            out.push('\\');
+        }
+        out.push('"');
+    }
+
+    fn pid_from_handle(handle: usize) -> WinResult<u32> {
+        // SAFETY: correct usage, and if handle is invalid just returns 0
+        let pid = unsafe { GetProcessId(HANDLE(handle as _)) };
+        if pid == 0 {
+            return Err(Error::from_thread());
+        }
+        Ok(pid)
+    }
+
+    fn program_data() -> WinResult<PathBuf> {
+        // SAFETY: correct ProgramData request and frees the PWSTR after it is cloned
+        let s = unsafe {
+            let pwstr = SHGetKnownFolderPath(&FOLDERID_ProgramData, KF_FLAG_CREATE, None)?;
+            let s = pwstr.to_string()?;
+            CoTaskMemFree(Some(pwstr.0.cast()));
+            s
+        };
+        Ok(PathBuf::from(s).join("zng-task-worker-runas"))
+    }
+
+    pub fn write_init_vars(env_vars: &[(&str, &str)]) -> std::io::Result<PathBuf> {
+        let dir = program_data()?;
+        let _ = std::fs::create_dir(&dir);
+        let id = std::process::id();
+        let mut n = 0;
+        let mut path = dir.join(format!("init-from-{id}-{n}"));
+        let file = loop {
+            match std::fs::File::create_new(&path) {
+                Ok(f) => break f,
+                Err(e) => {
+                    if let std::io::ErrorKind::AlreadyExists = e.kind() {
+                        n += 1;
+                        path = dir.join(format!("init-from-{id}-{n}"));
+                    } else {
+                        return Err(e);
+                    }
+                }
+            }
+        };
+        let mut file = std::io::BufWriter::new(file);
+        for (key, value) in env_vars {
+            file.write_fmt(format_args!("{key}={value}\n"))?;
+        }
+        file.flush()?;
+        Ok(path)
+    }
+
+    pub fn commit_init_vars(from: PathBuf, handle: usize) -> std::io::Result<()> {
+        let id = pid_from_handle(handle)?;
+        let dir = from.parent().unwrap();
+        let to = dir.join(format!("init-{id}"));
+        std::fs::rename(from, to)
+    }
+
+    pub fn take_init_vars() -> std::io::Result<bool> {
+        let dir = program_data()?;
+        let path = dir.join(format!("init-{}", std::process::id()));
+
+        let mut retries = 0;
+        let file = loop {
+            match std::fs::File::open(&path) {
+                Ok(f) => break f,
+                Err(e) => {
+                    if let std::io::ErrorKind::NotFound = e.kind()
+                        && dir.exists()
+                        && retries < 5
+                    {
+                        // app-process creates the dir and file before spawning us
+                        // after spawn it renames to the pid file, so we just need to wait a bit
+                        std::thread::sleep(std::time::Duration::from_millis(30));
+                        retries += 1;
+                        continue;
+                    } else {
+                        return Err(e);
+                    }
+                }
+            }
+        };
+        for line in std::io::BufReader::new(file).lines() {
+            let line = line?;
+            let (key, value) = line.split_once('=').unwrap();
+            assert!(key.starts_with("ZNG_TASK_IPC_WORKER_"), "");
+            // SAFETY: the process is just initing
+            unsafe {
+                std::env::set_var(key, value);
+            }
+        }
+
+        if let Err(e) = std::fs::remove_file(path) {
+            tracing::error!("cannot cleanup runas init file, {e}");
+        }
+        let _ = std::fs::remove_dir(dir);
+
+        Ok(true)
+    }
 }

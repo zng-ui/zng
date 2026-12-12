@@ -131,9 +131,9 @@ impl MemmapMut {
         #[cfg(windows)]
         {
             use std::os::windows::prelude::*;
-            use windows_sys::Win32::Storage::FileSystem::*;
+            use windows::Win32::Storage::FileSystem::*;
 
-            opt.attributes(FILE_ATTRIBUTE_TEMPORARY).custom_flags(FILE_FLAG_DELETE_ON_CLOSE);
+            opt.attributes(FILE_ATTRIBUTE_TEMPORARY.0).custom_flags(FILE_FLAG_DELETE_ON_CLOSE.0);
         }
         let file = opt.read(true).write(true).create_new(true).open(&file_path)?;
         file.lock()?;
