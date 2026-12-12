@@ -92,9 +92,10 @@ pub fn best(
             let var_cfg: Vec<Variation> = f
                 .synthesis
                 .variation_settings()
-                .iter()
-                .map(|&(tag, value)| Variation {
-                    tag: Tag::from_be_bytes(tag.to_be_bytes()),
+                .map(|(tag, value)| Variation {
+                    // after fontique v0.14 the endianness is not on the name,
+                    // but to_bytes is still to_be_bytes
+                    tag: Tag::from_be_bytes(tag.to_bytes()),
                     value,
                 })
                 .collect();
