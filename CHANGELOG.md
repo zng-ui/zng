@@ -4,6 +4,9 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+
+## 0.26.3
+
 * Implement `Worker::start_elevated` to run worker process as admin on Windows.
 * Define default value for `Wizard:pages` property. Enables `when` only assigns.
 * Fix `cargo zng res --tool sfx` not finding icon defined with relative path.
