@@ -59,7 +59,7 @@ wasm-bindgen = "0.2"
 [build-dependencies]
 dunce = { version = "1.0", default-features = false }
 phf_codegen = { version = "0.14", default-features = false }
-font-subset = { version = "0.1.0", default-features = false, features = ["std"], optional = true }
+font-subset = { version = "0.2.0", default-features = false, optional = true }
 
 [package.metadata.docs.rs]
 all-features = true
