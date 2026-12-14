@@ -5,7 +5,7 @@
 //! Each worker process can run multiple tasks in parallel, the worker type is [`Worker`]. Note that this module does not offer a fork
 //! implementation, the worker processes begin from the start state.
 //!
-//! You can use worker tasks to isolate code that potentially terminates the process, or to run tasks elevated as administrator on Windows.
+//! You can use worker tasks to isolate code that potentially terminates the process, or to run tasks elevated as administrator/root on Windows, Linux and macOS.
 //! Note that you only want to recover from panics in safe code consider using [`task::run_catch`] or [`task::wait_catch`] instead.
 //!
 //! You can send [IPC channel] endpoints in the task request messages, this can be useful for implementing progress reporting,
@@ -85,8 +85,7 @@
 //! it can be too little in some test runner machines. You can set the `"ZNG_TASK_WORKER_TIMEOUT"` environment variable to a custom
 //! timeout in seconds. The minimum value is 1 second, set to 0 or empty use the default timeout.
 
-use core::fmt;
-use std::{marker::PhantomData, path::PathBuf, pin::Pin, process::Stdio, sync::Arc};
+use std::{fmt, marker::PhantomData, path::PathBuf, pin::Pin, process::Stdio, sync::Arc};
 
 use parking_lot::Mutex;
 use zng_clone_move::{async_clmv, clmv};
@@ -128,6 +127,11 @@ enum WorkerProcess {
         worker: std::process::Child,
         stderr_tap: StderrTap,
     },
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    UnixElevated {
+        worker: std::process::Child,
+        stderr_tap: StderrTap,
+    },
     #[cfg(windows)]
     WindowsElevated { handle: usize },
 }
@@ -136,6 +140,8 @@ impl WorkerProcess {
     fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
         match self {
             WorkerProcess::Std { worker, .. } => worker.try_wait(),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            WorkerProcess::UnixElevated { worker, .. } => worker.try_wait(),
             #[cfg(windows)]
             WorkerProcess::WindowsElevated { handle } => Ok(windows_impl::try_wait(*handle, 50)?),
         }
@@ -147,8 +153,32 @@ impl WorkerProcess {
                 worker.kill()?;
                 worker.wait()
             }
+            #[cfg(target_os = "linux")]
+            WorkerProcess::UnixElevated { worker, .. } => {
+                // pkexec kills the worker process when it is killed
+                worker.kill()?;
+                worker.wait()
+            }
+            #[cfg(target_os = "macos")]
+            WorkerProcess::UnixElevated { worker, .. } => {
+                // shell script does not kill worker process when it is killed, wait 1s like Windows
+                let _ = worker.kill();
+                for _ in 0..10 {
+                    match worker.try_wait()? {
+                        Some(s) => return Ok(s),
+                        None => {
+                            std::thread::sleep(std::time::Duration::from_millis(100));
+                            continue;
+                        }
+                    }
+                }
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "cannot kill elevated process and it did not exit after 1s",
+                ))
+            }
             #[cfg(windows)]
-            WorkerProcess::WindowsElevated { handle } => match windows_impl::try_wait(*handle, 10000)? {
+            WorkerProcess::WindowsElevated { handle } => match windows_impl::try_wait(*handle, 1000)? {
                 Some(s) => Ok(s),
                 None => Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
@@ -161,6 +191,8 @@ impl WorkerProcess {
     fn into_stderr(self, remove_ansi_csi: bool) -> Txt {
         match self {
             WorkerProcess::Std { stderr_tap, .. } => stderr_tap.into_txt_blocking(remove_ansi_csi),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            WorkerProcess::UnixElevated { stderr_tap, .. } => stderr_tap.into_txt_blocking(remove_ansi_csi),
             #[cfg(windows)]
             WorkerProcess::WindowsElevated { .. } => "<cannot read stderr from elevated>".into(),
         }
@@ -173,12 +205,12 @@ impl<I: IpcValue, O: IpcValue> Worker<I, O> {
     /// Note that the current process must call [`run_worker`] at startup to actually work.
     /// You can use [`zng_env::on_process_start!`] to inject startup code.
     pub async fn start(worker_name: impl Into<Txt>) -> std::io::Result<Self> {
-        Self::start_impl(worker_name.into(), std::env::current_exe()?, &[], &[], false).await
+        Self::start_impl(worker_name.into(), std::env::current_exe()?, &[], &[], false, "").await
     }
 
     /// Start a worker process implemented in the current executable with custom env vars and args.
     pub async fn start_with(worker_name: impl Into<Txt>, env_vars: &[(&str, &str)], args: &[&str]) -> std::io::Result<Self> {
-        Self::start_impl(worker_name.into(), std::env::current_exe()?, env_vars, args, false).await
+        Self::start_impl(worker_name.into(), std::env::current_exe()?, env_vars, args, false, "").await
     }
 
     /// Start a worker process implemented in another executable with custom env vars and args.
@@ -188,10 +220,13 @@ impl<I: IpcValue, O: IpcValue> Worker<I, O> {
         env_vars: &[(&str, &str)],
         args: &[&str],
     ) -> std::io::Result<Self> {
-        Self::start_impl(worker_name.into(), worker_exe.into(), env_vars, args, false).await
+        Self::start_impl(worker_name.into(), worker_exe.into(), env_vars, args, false, "").await
     }
 }
-/// Functions that start the worker process as administrator on Windows.
+
+// TODO(breaking) refactor into Worker builder and WorkerClient(or Child) instance
+
+/// Functions that start the worker process as administrator on Windows, or as root on Linux or macOS.
 ///
 /// Note that when the app-process is already running elevated theses functions simply redirect to the normal `start`, `start_with` and
 /// `start_other`.
@@ -200,24 +235,29 @@ impl<I: IpcValue, O: IpcValue> Worker<I, O> {
 ///
 /// The input type `I` must not contains IPC resources (channels, `IpcBytes`), transferring these objects
 /// requires cloning system handles into the worker-process from the app-process, that will fail with access denied.
-/// The output type `O` could in principle contain IPC resources, but currently this panics, this might be solved upstream in the
+/// The output type `O` could in principle contain IPC resources, but currently this panics on Windows, this might be solved upstream in the
 /// `ipc-channel` crate (last reviewed v0.23.2).
 ///
 /// You can use named channels as a workaround, create a channel in any side and send only the name, connect on the other side,
 /// named channels work reliably across the privilege boundary. A workaround for `IpcBytes` is sending a cloned `Vec<u8>`, or if the payload is too
 /// big, saving to a temporary file and sending only the file path, if your security constrains allow it.
-#[cfg(windows)]
+///
+/// On Unix (Linux and macOS) a `/tmp` directory is used to pass the worker input/output channel names, this can fail if the root instance runs
+/// in an isolated mount namespace, such as a PrivateTmp service or a container, this is unlikely to affect normal desktop or CLI apps, but if you
+/// are targeting such an enviroment a workround would be to use the normal `start_other` instead, with a proxy executable that negotiations the
+/// elevation of the worker instance.
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 impl<I: IpcValue, O: IpcValue> Worker<I, O> {
-    /// Start a worker process with administrator rights.
+    /// Start a worker process with administrator/root rights.
     ///
     /// Apart from requesting admin rights this worker will behave like [`start`].
     ///
     /// [`start`]: Self::start
     pub async fn start_elevated(worker_name: impl Into<Txt>) -> std::io::Result<Self> {
-        Self::start_impl(worker_name.into(), std::env::current_exe()?, &[], &[], true).await
+        Self::start_impl(worker_name.into(), std::env::current_exe()?, &[], &[], true, "").await
     }
 
-    /// Start a worker process with administrator rights, custom env vars and args.
+    /// Start a worker process with administrator/root rights, custom env vars and args.
     ///
     /// Note that only `env_vars` are set on the elevated worker process, the system does not copy variables set on the current process
     /// to the worker process, unless the current process is already running as administrator. The `env_vars` are set on the worker process
@@ -227,10 +267,10 @@ impl<I: IpcValue, O: IpcValue> Worker<I, O> {
     ///
     /// [`start_with`]: Self::start_with
     pub async fn start_with_elevated(worker_name: impl Into<Txt>, env_vars: &[(&str, &str)], args: &[&str]) -> std::io::Result<Self> {
-        Self::start_impl(worker_name.into(), std::env::current_exe()?, env_vars, args, true).await
+        Self::start_impl(worker_name.into(), std::env::current_exe()?, env_vars, args, true, "").await
     }
 
-    /// Start a custom worker process with administrator rights.
+    /// Start a custom worker process with administrator/root rights.
     ///
     /// The same `env_vars` restrictions documented in `start_with_elevated` apply here.
     pub async fn start_other_elevated(
@@ -239,11 +279,47 @@ impl<I: IpcValue, O: IpcValue> Worker<I, O> {
         env_vars: &[(&str, &str)],
         args: &[&str],
     ) -> std::io::Result<Self> {
-        Self::start_impl(worker_name.into(), worker_exe.into(), env_vars, args, true).await
+        Self::start_impl(worker_name.into(), worker_exe.into(), env_vars, args, true, "").await
+    }
+
+    /// Start a worker process with root rights, custom env vars and args, and a custom prompt message.
+    ///
+    /// This is like [`start_with_elevated`] but shows the `custom_prompt` on the macOS security screen.
+    ///
+    /// [`start_with_elevated`]: Self::start_with_elevated
+    pub async fn start_with_elevated_prompt(
+        worker_name: impl Into<Txt>,
+        env_vars: &[(&str, &str)],
+        args: &[&str],
+        custom_prompt: &str,
+    ) -> std::io::Result<Self> {
+        Self::start_impl(worker_name.into(), std::env::current_exe()?, env_vars, args, true, custom_prompt).await
+    }
+
+    /// Start a custom worker process with root rights and a custom prompt message.
+    ///
+    /// This is like [`start_other_elevated`] but shows the `custom_prompt` on the macOS security screen.
+    ///
+    /// [`start_other_elevated`]: Self::start_other_elevated
+    pub async fn start_other_elevated_prompt(
+        worker_name: impl Into<Txt>,
+        worker_exe: impl Into<PathBuf>,
+        env_vars: &[(&str, &str)],
+        args: &[&str],
+        custom_prompt: &str,
+    ) -> std::io::Result<Self> {
+        Self::start_impl(worker_name.into(), worker_exe.into(), env_vars, args, true, custom_prompt).await
     }
 }
 impl<I: IpcValue, O: IpcValue> Worker<I, O> {
-    async fn start_impl(worker_name: Txt, exe: PathBuf, env_vars: &[(&str, &str)], args: &[&str], elevate: bool) -> std::io::Result<Self> {
+    async fn start_impl(
+        worker_name: Txt,
+        exe: PathBuf,
+        env_vars: &[(&str, &str)],
+        args: &[&str],
+        elevate: bool,
+        custom_elevate_prompt: &str,
+    ) -> std::io::Result<Self> {
         let exe = dunce::canonicalize(exe)?;
 
         // use two named channels instead of a single temporary one that sends channels
@@ -264,6 +340,13 @@ impl<I: IpcValue, O: IpcValue> Worker<I, O> {
 
         #[cfg(windows)]
         let elevate = elevate && windows_impl::is_running_as_admin() != Ok(true);
+        #[cfg(target_os = "linux")]
+        let elevate = elevate && linux_impl::is_running_as_root().ok() != Some(true);
+        #[cfg(target_os = "macos")]
+        let elevate = elevate && macos_impl::is_running_as_root().ok() != Some(true);
+
+        #[cfg(not(target_os = "macos"))]
+        let _ = custom_elevate_prompt;
 
         let (mut worker, elevated_env_vars) = if elevate {
             #[cfg(windows)]
@@ -274,7 +357,64 @@ impl<I: IpcValue, O: IpcValue> Worker<I, O> {
                 let env_vars = env_vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
                 (WorkerProcess::WindowsElevated { handle }, env_vars)
             }
-            #[cfg(not(windows))]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            {
+                let (_lock, init_path) = unix_impl::lock_write_init_vars(&exe, worker_env_vars)?;
+
+                #[cfg(target_os = "linux")]
+                let mut elevator = linux_impl::worker_elevator(exe, args);
+                #[cfg(target_os = "macos")]
+                let mut elevator = macos_impl::worker_elevator(exe, args, custom_elevate_prompt);
+
+                let mut elevator = blocking::unblock(move || elevator.spawn()).await?;
+                let stderr_tap = StderrTap::new_blocking(elevator.stderr.take().unwrap());
+
+                // wait user answser to password dialog (5 minutes)
+                let max_time = 5.minutes().as_millis() / 100;
+                for time in 0..=max_time {
+                    crate::deadline(100.ms()).await;
+                    if !init_path.exists() {
+                        // worker is running
+                        break;
+                    }
+                    if let Some(s) = elevator.try_wait()? {
+                        let stderr = stderr_tap.into_txt(true).await;
+                        #[cfg(target_os = "macos")]
+                        let is_cancel = matches!(s.code(), Some(1)) && stderr.contains("User canceled");
+                        #[cfg(target_os = "linux")]
+                        let is_cancel = matches!(s.code(), Some(126));
+                        return Err(if is_cancel {
+                            std::io::Error::new(
+                                std::io::ErrorKind::PermissionDenied,
+                                "cannot spawn elevated worker, user cancelled prompt",
+                            )
+                        } else {
+                            std::io::Error::other(format!("cannot spawn elevated worker\nexit code: {s:?}\nstderr:\n{stderr}"))
+                        });
+                    }
+                    if time == max_time {
+                        use std::fmt::Write as _;
+                        let mut msg = "elevated worker did not spawn after 5min".to_owned();
+                        if let Err(e) = elevator.kill() {
+                            write!(&mut msg, "\nkill error: {e:?}").unwrap();
+                        }
+                        let r = elevator.wait();
+                        let stderr = stderr_tap.into_txt(true).await;
+                        write!(&mut msg, "\nkill result: {r:?}\nstderr:\n{stderr}").unwrap();
+                        return Err(std::io::Error::other(msg));
+                    }
+                }
+
+                let env_vars = env_vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+                (
+                    WorkerProcess::UnixElevated {
+                        worker: elevator,
+                        stderr_tap,
+                    },
+                    env_vars,
+                )
+            }
+            #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
             unreachable!();
         } else {
             let mut worker = std::process::Command::new(exe);
@@ -285,7 +425,7 @@ impl<I: IpcValue, O: IpcValue> Worker<I, O> {
                 worker.arg(arg);
             }
 
-            worker.stderr(Stdio::piped());
+            worker.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
 
             let mut worker = blocking::unblock(move || worker.spawn()).await?;
 
@@ -636,6 +776,18 @@ fn run_worker_server(worker_name: &str) -> Option<(String, String)> {
         {
             return run_worker_server(worker_name);
         }
+        #[cfg(target_os = "linux")]
+        if let Ok(true) = (linux_impl::is_running_as_root())
+            && let Ok(true) = (linux_impl::take_init_vars())
+        {
+            return run_worker_server(worker_name);
+        }
+        #[cfg(target_os = "macos")]
+        if let Ok(true) = macos_impl::is_running_as_root()
+            && let Ok(true) = macos_impl::take_init_vars()
+        {
+            return run_worker_server(worker_name);
+        }
 
         None
     }
@@ -735,6 +887,206 @@ enum Response<O> {
 zng_unique_id::unique_id_64! {
     #[derive(serde::Serialize, serde::Deserialize)]
     struct RequestId;
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod unix_impl {
+    use std::{
+        fs,
+        hash::{Hash as _, Hasher as _},
+        io::{self, BufRead as _, Write as _},
+        os::unix::fs::MetadataExt as _,
+        path::{Path, PathBuf},
+    };
+
+    pub fn is_running_as_root() -> io::Result<bool> {
+        // SAFETY: basic unix system call
+        unsafe extern "C" {
+            fn geteuid() -> u32;
+        }
+        Ok(unsafe { geteuid() } == 0)
+    }
+
+    // Both `pkexec` and `osascript` don't provide the the actual worker process ID on spawn,
+    // so we can't use it to disambiguate. That means we need the same path for potentially multiple
+    // workers, the solution is:
+    //
+    // - app-process creates all $runas_stage_dir/.lock and locks
+    // - app-process creates $runas_stage_dir/init with vars
+    // - app-process spawns worker-process
+    // - system shows shows password dialog
+    // - worker-process spawns and deletes $runas_stage_dir/init
+    // - app-process detects that and unlocks, cleanup
+    // - OR user cancels, app-process detects that (from exit code/stderr) and removes init, unlocks, cleanup
+    // - OR app-process timesout, kill the spawn (removes password dialog?), cleanup
+    //
+    // path needs to be globally unique, same issue as Windows, can't trust TEMP is not different elevated,
+    // unfortunatly there no way to avoid a PrivateTmp type of issue where root's /tmp is a different mount namespace,
+    // this limiation is documented
+    fn stage_dir() -> PathBuf {
+        PathBuf::from("/tmp/zng-task-worker-runas")
+    }
+
+    pub(crate) struct InitVarsGuard {
+        _lock: Option<fs::File>,
+        lock_path: PathBuf,
+    }
+    impl Drop for InitVarsGuard {
+        fn drop(&mut self) {
+            // unlink $stage_dir/hash/id
+            let _ = fs::remove_file(&self.lock_path);
+            // unlink $stage_dir/hash if empty
+            let hash_dir = self.lock_path.parent().unwrap();
+            let _ = fs::remove_dir(hash_dir);
+            // unlink $stage_dir if empty
+            let _ = fs::remove_dir(hash_dir.parent().unwrap());
+
+            if let Err(e) = self._lock.take().unwrap().unlock() {
+                tracing::error!("cannot unlock init vars, {e}");
+            }
+        }
+    }
+
+    pub(crate) fn lock_write_init_vars(bin_path: &Path, env: &[(&str, &str)]) -> io::Result<(InitVarsGuard, PathBuf)> {
+        let mut s = std::hash::DefaultHasher::new();
+        bin_path.hash(&mut s);
+        let hash = s.finish();
+
+        let stage_dir = stage_dir().join(format!("{hash:x}"));
+        fs::create_dir_all(&stage_dir)?;
+
+        let lock_path = stage_dir.join("lock");
+        let lock_file = loop {
+            fs::create_dir_all(&stage_dir)?;
+
+            let file = match fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&lock_path)
+            {
+                Ok(f) => f,
+                // previous guard removed file before we lock
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+
+            file.lock()?;
+
+            // verify the .lock was not unlinked while we waited
+            let fd_meta = file.metadata()?;
+            match fs::metadata(&lock_path) {
+                Ok(path_meta) if fd_meta.dev() == path_meta.dev() && fd_meta.ino() == path_meta.ino() => {
+                    break file;
+                }
+                _ => continue,
+            }
+        };
+
+        let guard = InitVarsGuard {
+            _lock: Some(lock_file),
+            lock_path,
+        };
+
+        let init_path = stage_dir.join("init");
+        let init = fs::File::create(&init_path)?;
+        let mut init = io::BufWriter::new(init);
+        for (key, value) in env {
+            init.write_fmt(format_args!("{key}={value}\n"))?;
+        }
+
+        Ok((guard, init_path))
+    }
+
+    pub(crate) fn take_init_vars() -> std::io::Result<bool> {
+        let bin_path = std::env::current_exe()?;
+        let mut s = std::hash::DefaultHasher::new();
+        bin_path.hash(&mut s);
+        let hash = s.finish();
+
+        let init_path = stage_dir().join(format!("{hash:x}/init"));
+        let init = fs::File::open(&init_path)?;
+        for line in io::BufReader::new(init).lines() {
+            let line = line?;
+            let (key, value) = line.split_once('=').unwrap();
+            assert!(key.starts_with("ZNG_TASK_IPC_WORKER_"), "");
+            // SAFETY: the process is just initing
+            unsafe {
+                std::env::set_var(key, value);
+            }
+        }
+        let _ = fs::remove_file(init_path);
+
+        Ok(true)
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux_impl {
+    use std::{path::PathBuf, process::Stdio};
+
+    pub use super::unix_impl::*;
+
+    /// Special exit codes
+    ///
+    /// - 126 user cancelled
+    /// - 127  no pkexec or auth fails
+    pub fn worker_elevator(bin_path: PathBuf, args: &[&str]) -> std::process::Command {
+        let mut cmd = std::process::Command::new("pkexec");
+        cmd.arg(bin_path)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        cmd
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos_impl {
+    use std::{path::PathBuf, process::Stdio};
+
+    pub use super::unix_impl::*;
+
+    /// Special exit code:
+    ///
+    /// - 1 and stderr contains "User canceled. (-128)" when user cancels
+    pub fn worker_elevator(bin_path: PathBuf, args: &[&str], custom_prompt: &str) -> std::process::Command {
+        // osascript executes an AppleScript string. Because `do shell script` runs via `/bin/sh`,
+        // we must shell-escape the binary path and arguments, then escape quotes/backslashes for AppleScript.
+        let mut shell_cmd = shell_escape(bin_path.to_str().unwrap_or_default());
+        for arg in args {
+            shell_cmd.push(' ');
+            shell_cmd.push_str(&shell_escape(arg));
+        }
+
+        let custom_prompt = if custom_prompt.is_empty() {
+            String::new()
+        } else {
+            format!(" with prompt \"{}\"", escape_applescript(custom_prompt))
+        };
+        let applescript = format!(
+            "do shell script \"{}\"{custom_prompt} with administrator privileges",
+            escape_applescript(&shell_cmd)
+        );
+
+        let mut cmd = std::process::Command::new("osascript");
+        cmd.arg("-e")
+            .arg(applescript)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        cmd
+    }
+    fn shell_escape(s: &str) -> String {
+        // Single-quoting in POSIX sh safely escapes everything except single quotes themselves
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+    fn escape_applescript(s: &str) -> String {
+        // Inside AppleScript double-quoted strings, backslashes and double quotes must be escaped
+        s.replace('\\', "\\\\").replace('"', "\\\"")
+    }
 }
 
 #[cfg(windows)]

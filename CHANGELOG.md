@@ -4,6 +4,7 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+* Implement `Worker::start_elevated` to run worker process as root on Linux and macOS.
 
 ## 0.26.3
 
