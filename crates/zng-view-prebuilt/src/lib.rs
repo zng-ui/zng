@@ -17,7 +17,10 @@ use parking_lot::Mutex;
 use std::{env, io, mem, path::PathBuf};
 use zng_view_api::StaticPatch;
 
-zng_env::on_process_start!(|_| {
+zng_env::on_process_start!(|a| {
+    if a.yield_count < 10 {
+        return a.yield_once(); // avoid linking lib for worker processes
+    }
     if std::env::var("ZNG_VIEW_NO_INIT_START").is_err() {
         if !zng_env::about().is_test {
             view_process_main();
