@@ -53,6 +53,9 @@ impl fmt::Display for TaskTypeId {
     }
 }
 
+// TODO(breaking) something for SetupTask to indicate it needs to run elevated
+// like a trait for InstallConfig, PrepareInstall and Install types that tracks if needs elevation.
+
 /// Represents an install and uninstall task implementation.
 ///
 /// Setup tasks runs in steps, steps do not necessarily run on the same process, communication

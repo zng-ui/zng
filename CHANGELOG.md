@@ -4,6 +4,8 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+* Implement entry source cleanup for `cargo zng res --tool tar`.
+    - `[[entry]]` now has an optional `remove` value.
 * Implement `Worker::start_elevated` to run worker process as root on Linux and macOS.
 
 ## 0.26.3

@@ -30,7 +30,8 @@ The syntax is a TOML file, the tables are:
 
 [[entry]] — Array of entries to pack.
 path — Path or glob pattern, relative to the workspace root. Required.
-name — Optional name of the file on the TAR container. Optional.
+name — Name of the file on the TAR container. Optional.
+remove — Remove all matched files/dirs after successful compression. Optional.
 
 Each entry can be a file, directory or glob selection. Only file and directory 
 entries are supported by this tool, other tar archive entries are not supported.
@@ -47,6 +48,10 @@ If 'name' ends with "/*" the selected files and dirs are named in this TAR dir.
 
 All 'name' paths are relative to the TAR root, "/foo" is packed as "foo".
 
+If 'remove' is true and compression succeeds permanently deletes all matched files and all
+matched empty directories (after file remove). If the path is a glob the root part is not
+removed, example: "bin/*" will remove "bin/dir/file" and "bin/dir", but will not remove "bin".
+
 [filter] — Optional lossless transform to apply to the TAR
 bcj — Branch/Call/Jump filter that optimizes compression of binary code files.
     Values: "x86", "arm", "arm64", "arm-thumb", "ppc", "sparc", "ia64", "riscv"
@@ -58,10 +63,12 @@ The decompressor must undo these changes before reading the TAR. The 'sfx suppor
 level — Compression level, -131072..=22, 0 means no compression, default is 19.
 
 Compress the TAR, after [filter] is applied, using ZStandard. The "contentsize" field of zstd header
-is correctly set, so this is fully compatible with 'sfx that uses this field to report response stream length.
+is correctly set, so this is fully compatible with 'sfx that reports response stream length.
 
 [gzip] — Optional GZip compression
 level — Compression level, 0..=9, 0 means no compression, default is 8.
+
+Compress the TAR, after [filter] is applies, using GZip deflate.
 
 "#;
 pub(super) fn tar() {
@@ -116,25 +123,53 @@ pub(super) fn tar() {
     // avoids some IO in the builder
     target.follow_symlinks(false);
 
+    let mut remove_files = vec![];
+    let mut remove_dirs = vec![];
+
     for entry in tar_entries {
         println!("{}", entry.name);
         if matches!(entry.header.entry_type(), ::tar::EntryType::Directory) {
             const NONE: &[u8] = &[];
             target.append(&entry.header, NONE).unwrap_or_else(|e| fatal!("{e}"));
+            if entry.remove {
+                remove_dirs.push(entry.source);
+            }
         } else {
             let file = std::fs::File::open(&entry.source).unwrap_or_else(|e| fatal!("{e}"));
             target.append(&entry.header, file).unwrap_or_else(|e| fatal!("{e}"));
+            if entry.remove {
+                remove_files.push(entry.source);
+            }
         }
     }
 
     target.finish().unwrap_or_else(|e| fatal!("{e}"));
     target.into_inner().unwrap().finish().unwrap_or_else(|e| fatal!("{e}"));
+
+    for file in remove_files {
+        println_v!("remove file {}", file.display());
+        if let Err(e) = std::fs::remove_file(&file)
+            && !matches!(e.kind(), std::io::ErrorKind::NotFound)
+        {
+            error!("cannot remove file {}, {e}", file.display());
+        }
+    }
+    remove_dirs.sort_by(|a, b| b.cmp(a));
+    for dir in remove_dirs {
+        println_v!("remove dir {}", dir.display());
+        if let Err(e) = std::fs::remove_dir(&dir)
+            && !matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty)
+        {
+            error!("cannot remove dir {}, {e}", dir.display());
+        }
+    }
 }
 
 struct TarEntry {
     source: PathBuf,
     name: Rc<String>,
     header: ::tar::Header,
+    remove: bool,
 }
 fn collect_tar_entries(entries: Vec<Entry>) -> Vec<TarEntry> {
     let mut tar = Vec::with_capacity(entries.len());
@@ -209,6 +244,7 @@ fn collect_tar_entries(entries: Vec<Entry>) -> Vec<TarEntry> {
                     source: glob_entry,
                     name,
                     header,
+                    remove: entry.remove,
                 });
             } else if glob_entry.is_dir() {
                 let dir_prefix = if name_is_prefix {
@@ -249,6 +285,7 @@ fn collect_tar_entries(entries: Vec<Entry>) -> Vec<TarEntry> {
                             source: dir_entry.to_path_buf(),
                             name,
                             header,
+                            remove: entry.remove,
                         });
                     }
                 }
@@ -319,6 +356,8 @@ struct Entry {
     path: String,
     #[serde(default)]
     name: String,
+    #[serde(default)]
+    remove: bool,
 }
 #[derive(Deserialize, Default)]
 struct Filter {
