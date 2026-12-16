@@ -240,11 +240,12 @@ impl<I: IpcValue, O: IpcValue> Worker<I, O> {
 ///
 /// You can use named channels as a workaround, create a channel in any side and send only the name, connect on the other side,
 /// named channels work reliably across the privilege boundary. A workaround for `IpcBytes` is sending a cloned `Vec<u8>`, or if the payload is too
-/// big, saving to a temporary file and sending only the file path, if your security constrains allow it.
+/// big, saving to a temporary file and sending only the file path, if your security constrains allow it. Note that on macOS named channels
+/// must be created on the worker-process (the root process).
 ///
 /// On Unix (Linux and macOS) a `/tmp` directory is used to pass the worker input/output channel names, this can fail if the root instance runs
 /// in an isolated mount namespace, such as a PrivateTmp service or a container, this is unlikely to affect normal desktop or CLI apps, but if you
-/// are targeting such an enviroment a workround would be to use the normal `start_other` instead, with a proxy executable that negotiations the
+/// are targeting such an environment a workaround would be to use the normal `start_other` instead, with a proxy executable that negotiations the
 /// elevation of the worker instance.
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 impl<I: IpcValue, O: IpcValue> Worker<I, O> {
@@ -322,31 +323,67 @@ impl<I: IpcValue, O: IpcValue> Worker<I, O> {
     ) -> std::io::Result<Self> {
         let exe = dunce::canonicalize(exe)?;
 
+        let elevate = cfg_select! {
+            windows => elevate && windows_impl::is_running_as_admin() != Ok(true),
+            target_os = "linux" => elevate && linux_impl::is_running_as_root().ok() != Some(true),
+            target_os = "macos" => elevate && macos_impl::is_running_as_root().ok() != Some(true),
+            _ => false,
+        };
+
+        #[cfg(not(target_os = "macos"))]
+        let _ = custom_elevate_prompt;
+
         // use two named channels instead of a single temporary one that sends channels
         // because elevated workers can only connect with named channels
-        let request_sender = NamedIpcSender::<Request<I>>::new()?;
-        let response_receiver = NamedIpcReceiver::<Response<O>>::new()?;
-
-        let server_names = format!("{}-zng-worker-{}", request_sender.name(), response_receiver.name());
+        //
+        // on macOS root channels need to be created on the worker-process
+        cfg_select! {
+            target_os = "macos" => {
+                let request_sender;
+                let response_receiver;
+                let server_names;
+                if elevate {
+                    request_sender = None;
+                    response_receiver = None;
+                    server_names = None;
+                } else {
+                    request_sender = Some(NamedIpcSender::<Request<I>>::new()?);
+                    response_receiver = Some(NamedIpcReceiver::<Response<O>>::new()?);
+                    server_names = Some(format!("{}-zng-worker-{}", request_sender.name(), response_receiver.name()));
+                }
+            }
+            _ => {
+                let request_sender = NamedIpcSender::<Request<I>>::new()?;
+                let response_receiver = NamedIpcReceiver::<Response<O>>::new()?;
+                let server_names = format!("{}-zng-worker-{}", request_sender.name(), response_receiver.name());
+            }
+        }
 
         // in !elevate runs these vars and `env_vars` are set on the std Command
         // in elevate these vars are written to `init_vars_path` and `env_vars` is send over channel
         //  to avoid potentially writing secrets to disk
-        let worker_env_vars = &[
+        let worker_env_vars = cfg_select! {
+            target_os = "macos" => if elevate {
+                &[
+                    (WORKER_VERSION, crate::process::worker::VERSION),
+                    (WORKER_NAME, worker_name.as_str()),
+                ]
+            } else {
+                &[
+                    (WORKER_VERSION, crate::process::worker::VERSION),
+                    (WORKER_SERVER, server_names.as_ref().unwrap().as_str()),
+                    (WORKER_NAME, worker_name.as_str()),
+                ]
+            },
+            _ => &[
             (WORKER_VERSION, crate::process::worker::VERSION),
             (WORKER_SERVER, server_names.as_str()),
             (WORKER_NAME, worker_name.as_str()),
-        ];
+        ]
+        };
 
-        #[cfg(windows)]
-        let elevate = elevate && windows_impl::is_running_as_admin() != Ok(true);
-        #[cfg(target_os = "linux")]
-        let elevate = elevate && linux_impl::is_running_as_root().ok() != Some(true);
         #[cfg(target_os = "macos")]
-        let elevate = elevate && macos_impl::is_running_as_root().ok() != Some(true);
-
-        #[cfg(not(target_os = "macos"))]
-        let _ = custom_elevate_prompt;
+        let mut channel_names = None;
 
         let (mut worker, elevated_env_vars) = if elevate {
             #[cfg(windows)]
@@ -359,7 +396,10 @@ impl<I: IpcValue, O: IpcValue> Worker<I, O> {
             }
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             {
-                let (_lock, init_path) = unix_impl::lock_write_init_vars(&exe, worker_env_vars)?;
+                #[cfg(target_os = "linux")]
+                let (_lock, init_path) = linux_impl::lock_write_init_vars(&exe, worker_env_vars)?;
+                #[cfg(target_os = "macos")]
+                let (_lock, init_path, channels_path) = macos_impl::lock_write_init_vars(&exe, worker_env_vars)?;
 
                 #[cfg(target_os = "linux")]
                 let mut elevator = linux_impl::worker_elevator(exe, args);
@@ -369,7 +409,7 @@ impl<I: IpcValue, O: IpcValue> Worker<I, O> {
                 let mut elevator = blocking::unblock(move || elevator.spawn()).await?;
                 let stderr_tap = StderrTap::new_blocking(elevator.stderr.take().unwrap());
 
-                // wait user answser to password dialog (5 minutes)
+                // wait user answer to password dialog (5 minutes)
                 let max_time = 5.minutes().as_millis() / 100;
                 for time in 0..=max_time {
                     crate::deadline(100.ms()).await;
@@ -404,6 +444,18 @@ impl<I: IpcValue, O: IpcValue> Worker<I, O> {
                         return Err(std::io::Error::other(msg));
                     }
                 }
+                #[cfg(target_os = "macos")]
+                channel_names = Some({
+                    let f = std::fs::File::open(channels_path);
+                    let line = std::io::BufReader::new(f)
+                        .lines()
+                        .next()
+                        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "expected channel names"))??;
+                    let (a, b) = line
+                        .split_once("-zng-worker-")
+                        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "expected channel names"))?;
+                    (a.to_owned(), b.to_owned())
+                });
 
                 let env_vars = env_vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
                 (
@@ -444,12 +496,35 @@ impl<I: IpcValue, O: IpcValue> Worker<I, O> {
             _ => 10,
         };
 
-        let mut request_sender = request_sender.connect_deadline(timeout.secs()).await;
-        let mut response_receiver = if let Err(e) = &request_sender {
-            Err(e.clone())
-        } else {
-            response_receiver.connect_deadline(timeout.secs()).await
-        };
+        cfg_select! {
+            target_os = "macos" => {
+                let mut request_sender;
+                let mut response_receiver;
+                if let Some((s, r)) = channel_names {
+                    request_sender = IpcSender::connect(s).await;
+                    response_receiver = if let Err(e) = &request_sender {
+                        Err(e.clone())
+                    } else {
+                        IpcReceiver::connect(r).await
+                    };
+                } else {
+                    request_sender = request_sender.connect_deadline(timeout.secs()).await;
+                    response_receiver = if let Err(e) = &request_sender {
+                        Err(e.clone())
+                    } else {
+                        response_receiver.connect_deadline(timeout.secs()).await
+                    };
+                }
+            }
+            _ => {
+                let mut request_sender = request_sender.connect_deadline(timeout.secs()).await;
+                let mut response_receiver = if let Err(e) = &request_sender {
+                    Err(e.clone())
+                } else {
+                    response_receiver.connect_deadline(timeout.secs()).await
+                };
+            }
+        }
 
         // elevated connection may need to set env vars, take opportunity to test/warmup the channels
         // as channels across privilege boundaries have, this way if it will fail at least it
@@ -703,16 +778,37 @@ where
     F: Future<Output = O> + Send + 'static,
 {
     let name = worker_name.into();
-    if let Some((request_channel, response_channel)) = run_worker_server(&name) {
+    if let Some((request_channel, response_channel, elevated)) = run_worker_server(&name, false) {
         // SAFETY: the process is just initing
         unsafe { std::env::set_var("RUST_BACKTRACE", "full") };
 
         zng_env::init_process_name(zng_txt::formatx!("worker-process ({name}, {})", std::process::id()));
 
-        let mut request_receiver =
-            IpcReceiver::connect(request_channel).unwrap_or_else(|e| panic!("failed to connect to '{name}' init channel, {e}"));
-        let mut response_sender =
-            IpcSender::connect(response_channel).unwrap_or_else(|e| panic!("failed to connect to '{name}' init channel, {e}"));
+        cfg_select! {
+            target_os = "macos" => {
+                let recv;
+                let sender;
+                if elevated {
+                    debug_assert!(request_channel.is_empty(), response_channel.is_empty());
+                    recv = NamedIpcReceiver::<Request<I>>::new();
+                    sender = NamedIpcSender::<Response<O>>::new();
+                    macos_impl::write_channels(recv.name(), sender.name());
+                    todo!()
+                } else {
+                    recv = IpcReceiver::connect(request_channel);
+                    sender = IpcSender::connect(response_channel);
+                }
+                let mut request_receiver = recv.unwrap_or_else(|e| panic!("failed to connect to '{name}' init channel, {e}"));
+                let mut responser_sender = sender.unwrap_or_else(|e| panic!("failed to connect to '{name}' init channel, {e}"));
+            }
+            _ => {
+                let _ = elevated;
+                let mut request_receiver =
+                    IpcReceiver::connect(request_channel).unwrap_or_else(|e| panic!("failed to connect to '{name}' init channel, {e}"));
+                let mut response_sender =
+                    IpcSender::connect(response_channel).unwrap_or_else(|e| panic!("failed to connect to '{name}' init channel, {e}"));
+            }
+        }
 
         let handler = Arc::new(handler);
 
@@ -750,7 +846,8 @@ where
         zng_env::exit(0);
     }
 }
-fn run_worker_server(worker_name: &str) -> Option<(String, String)> {
+
+fn run_worker_server(worker_name: &str, elevated: bool) -> Option<(String, String, bool)> {
     if let Ok(w_name) = std::env::var(WORKER_NAME)
         && let Ok(version) = std::env::var(WORKER_VERSION)
         && let Ok(server_name) = std::env::var(WORKER_SERVER)
@@ -764,7 +861,7 @@ fn run_worker_server(worker_name: &str) -> Option<(String, String)> {
         }
 
         if let Some((s, r)) = server_name.split_once("-zng-worker-") {
-            Some((s.to_owned(), r.to_owned()))
+            Some((s.to_owned(), r.to_owned(), elevated))
         } else {
             eprintln!("worker '{worker_name}' has invalid server name");
             zng_env::exit(i32::from_le_bytes(*b"vapi"));
@@ -774,19 +871,23 @@ fn run_worker_server(worker_name: &str) -> Option<(String, String)> {
         if let Ok(true) = windows_impl::is_running_as_admin()
             && let Ok(true) = windows_impl::take_init_vars()
         {
-            return run_worker_server(worker_name);
+            return run_worker_server(worker_name, true);
         }
         #[cfg(target_os = "linux")]
         if let Ok(true) = (linux_impl::is_running_as_root())
             && let Ok(true) = (linux_impl::take_init_vars())
         {
-            return run_worker_server(worker_name);
+            return run_worker_server(worker_name, true);
         }
         #[cfg(target_os = "macos")]
         if let Ok(true) = macos_impl::is_running_as_root()
             && let Ok(true) = macos_impl::take_init_vars()
         {
-            return run_worker_server(worker_name);
+            // SAFETY: this is just a signal for inverted init that is read on the same thread recursive
+            unsafe {
+                std::env::set_var(WORKER_SERVER, "-zng-worker-");
+            }
+            return run_worker_server(worker_name, true);
         }
 
         None
@@ -918,11 +1019,11 @@ mod unix_impl {
     // - worker-process spawns and deletes $runas_stage_dir/init
     // - app-process detects that and unlocks, cleanup
     // - OR user cancels, app-process detects that (from exit code/stderr) and removes init, unlocks, cleanup
-    // - OR app-process timesout, kill the spawn (removes password dialog?), cleanup
+    // - OR app-process timeout, kill the spawn (removes password dialog?), cleanup
     //
     // path needs to be globally unique, same issue as Windows, can't trust TEMP is not different elevated,
-    // unfortunatly there no way to avoid a PrivateTmp type of issue where root's /tmp is a different mount namespace,
-    // this limiation is documented
+    // unfortunately there no way to avoid a PrivateTmp type of issue where root's /tmp is a different mount namespace,
+    // this limitation is documented
     fn stage_dir() -> PathBuf {
         PathBuf::from("/tmp/zng-task-worker-runas")
     }
@@ -1045,9 +1146,19 @@ mod linux_impl {
 
 #[cfg(target_os = "macos")]
 mod macos_impl {
-    use std::{path::PathBuf, process::Stdio};
+    use std::{io, path::PathBuf, process::Stdio};
 
     pub use super::unix_impl::*;
+
+    pub(crate) fn lock_write_init_vars(bin_path: &Path, env: &[(&str, &str)]) -> io::Result<(InitVarsGuard, PathBuf)> {
+        let (guard, init_path) = super::unix_impl::lock_write_init_vars(bin_path, env)?;
+        let mut channels_path = init_path.with_name("names");
+        Ok((guard, init_path, channels_path))
+    }
+
+    pub(crate) fn write_channels(request: &str, response: &str) -> io::Result<()> {
+
+    }
 
     /// Special exit code:
     ///
