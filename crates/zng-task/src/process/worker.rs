@@ -349,7 +349,7 @@ impl<I: IpcValue, O: IpcValue> Worker<I, O> {
                 } else {
                     request_sender = Some(NamedIpcSender::<Request<I>>::new()?);
                     response_receiver = Some(NamedIpcReceiver::<Response<O>>::new()?);
-                    server_names = Some(format!("{}-zng-worker-{}", request_sender.name(), response_receiver.name()));
+                    server_names = Some(format!("{}-zng-worker-{}", request_sender.as_ref().unwrap().name(), response_receiver.as_ref().unwrap().name()));
                 }
             }
             _ => {
@@ -367,19 +367,19 @@ impl<I: IpcValue, O: IpcValue> Worker<I, O> {
                 &[
                     (WORKER_VERSION, crate::process::worker::VERSION),
                     (WORKER_NAME, worker_name.as_str()),
-                ]
+                ][..]
             } else {
                 &[
                     (WORKER_VERSION, crate::process::worker::VERSION),
                     (WORKER_SERVER, server_names.as_ref().unwrap().as_str()),
                     (WORKER_NAME, worker_name.as_str()),
-                ]
+                ][..]
             },
             _ => &[
-            (WORKER_VERSION, crate::process::worker::VERSION),
-            (WORKER_SERVER, server_names.as_str()),
-            (WORKER_NAME, worker_name.as_str()),
-        ]
+                (WORKER_VERSION, crate::process::worker::VERSION),
+                (WORKER_SERVER, server_names.as_str()),
+                (WORKER_NAME, worker_name.as_str()),
+            ]
         };
 
         #[cfg(target_os = "macos")]
@@ -445,17 +445,20 @@ impl<I: IpcValue, O: IpcValue> Worker<I, O> {
                     }
                 }
                 #[cfg(target_os = "macos")]
-                channel_names = Some({
-                    let f = std::fs::File::open(channels_path);
-                    let line = std::io::BufReader::new(f)
-                        .lines()
-                        .next()
-                        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "expected channel names"))??;
-                    let (a, b) = line
-                        .split_once("-zng-worker-")
-                        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "expected channel names"))?;
-                    (a.to_owned(), b.to_owned())
-                });
+                {
+                    use std::io::BufRead as _;
+                    channel_names = Some({
+                        let f = std::fs::File::open(channels_path)?;
+                        let line = std::io::BufReader::new(f)
+                            .lines()
+                            .next()
+                            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "expected channel names"))??;
+                        let (a, b) = line
+                            .split_once("-zng-worker-")
+                            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "expected channel names"))?;
+                        (a.to_owned(), b.to_owned())
+                    });
+                }
 
                 let env_vars = env_vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
                 (
@@ -498,23 +501,25 @@ impl<I: IpcValue, O: IpcValue> Worker<I, O> {
 
         cfg_select! {
             target_os = "macos" => {
-                let mut request_sender;
-                let mut response_receiver;
+                let req;
+                let resp;
                 if let Some((s, r)) = channel_names {
-                    request_sender = IpcSender::connect(s).await;
-                    response_receiver = if let Err(e) = &request_sender {
+                    req = IpcSender::connect(s);
+                    resp = if let Err(e) = &req {
                         Err(e.clone())
                     } else {
-                        IpcReceiver::connect(r).await
+                        IpcReceiver::connect(r)
                     };
                 } else {
-                    request_sender = request_sender.connect_deadline(timeout.secs()).await;
-                    response_receiver = if let Err(e) = &request_sender {
+                    req = request_sender.unwrap().connect_deadline(timeout.secs()).await;
+                    resp = if let Err(e) = &req {
                         Err(e.clone())
                     } else {
-                        response_receiver.connect_deadline(timeout.secs()).await
+                        response_receiver.unwrap().connect_deadline(timeout.secs()).await
                     };
                 }
+                let mut request_sender = req;
+                let mut response_receiver = resp;
             }
             _ => {
                 let mut request_sender = request_sender.connect_deadline(timeout.secs()).await;
@@ -789,17 +794,18 @@ where
                 let recv;
                 let sender;
                 if elevated {
-                    debug_assert!(request_channel.is_empty(), response_channel.is_empty());
-                    recv = NamedIpcReceiver::<Request<I>>::new();
-                    sender = NamedIpcSender::<Response<O>>::new();
-                    macos_impl::write_channels(recv.name(), sender.name());
-                    todo!()
+                    debug_assert!(request_channel.is_empty() && response_channel.is_empty());
+                    let rx = NamedIpcReceiver::<Request<I>>::new().unwrap_or_else(|e| panic!("failed to create channel, {e}"));
+                    let sx = NamedIpcSender::<Response<O>>::new().unwrap_or_else(|e| panic!("failed to create channel, {e}"));
+                    macos_impl::write_channels(rx.name(), sx.name()).unwrap_or_else(|e| panic!("failed to write channels, {e}"));
+                    recv = rx.connect_blocking();
+                    sender = sx.connect_blocking();
                 } else {
                     recv = IpcReceiver::connect(request_channel);
                     sender = IpcSender::connect(response_channel);
                 }
                 let mut request_receiver = recv.unwrap_or_else(|e| panic!("failed to connect to '{name}' init channel, {e}"));
-                let mut responser_sender = sender.unwrap_or_else(|e| panic!("failed to connect to '{name}' init channel, {e}"));
+                let mut response_sender = sender.unwrap_or_else(|e| panic!("failed to connect to '{name}' init channel, {e}"));
             }
             _ => {
                 let _ = elevated;
@@ -1024,10 +1030,9 @@ mod unix_impl {
     // path needs to be globally unique, same issue as Windows, can't trust TEMP is not different elevated,
     // unfortunately there no way to avoid a PrivateTmp type of issue where root's /tmp is a different mount namespace,
     // this limitation is documented
-    fn stage_dir() -> PathBuf {
+    pub(crate) fn stage_dir() -> PathBuf {
         PathBuf::from("/tmp/zng-task-worker-runas")
     }
-
     pub(crate) struct InitVarsGuard {
         _lock: Option<fs::File>,
         lock_path: PathBuf,
@@ -1146,18 +1151,28 @@ mod linux_impl {
 
 #[cfg(target_os = "macos")]
 mod macos_impl {
-    use std::{io, path::PathBuf, process::Stdio};
+    use std::{
+        hash::{Hash as _, Hasher as _},
+        io,
+        path::{Path, PathBuf},
+        process::Stdio,
+    };
 
     pub use super::unix_impl::*;
 
-    pub(crate) fn lock_write_init_vars(bin_path: &Path, env: &[(&str, &str)]) -> io::Result<(InitVarsGuard, PathBuf)> {
+    pub(crate) fn lock_write_init_vars(bin_path: &Path, env: &[(&str, &str)]) -> io::Result<(InitVarsGuard, PathBuf, PathBuf)> {
         let (guard, init_path) = super::unix_impl::lock_write_init_vars(bin_path, env)?;
-        let mut channels_path = init_path.with_name("names");
+        let channels_path = init_path.with_file_name("names");
         Ok((guard, init_path, channels_path))
     }
 
     pub(crate) fn write_channels(request: &str, response: &str) -> io::Result<()> {
-
+        let bin_path = std::env::current_exe()?;
+        let mut s = std::hash::DefaultHasher::new();
+        bin_path.hash(&mut s);
+        let hash = s.finish();
+        let channels_path = stage_dir().join(format!("{hash:x}/names"));
+        std::fs::write(channels_path, format!("{request}-zng-worker-{response}").as_bytes())
     }
 
     /// Special exit code:
