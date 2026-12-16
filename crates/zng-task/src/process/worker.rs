@@ -5,7 +5,7 @@
 //! Each worker process can run multiple tasks in parallel, the worker type is [`Worker`]. Note that this module does not offer a fork
 //! implementation, the worker processes begin from the start state.
 //!
-//! You can use worker tasks to isolate code that potentially terminates the process, or to run tasks elevated as administrator on Windows.
+//! You can use worker tasks to isolate code that potentially terminates the process, or to run tasks elevated as administrator/root on Windows, Linux and macOS.
 //! Note that you only want to recover from panics in safe code consider using [`task::run_catch`] or [`task::wait_catch`] instead.
 //!
 //! You can send [IPC channel] endpoints in the task request messages, this can be useful for implementing progress reporting,
@@ -85,8 +85,7 @@
 //! it can be too little in some test runner machines. You can set the `"ZNG_TASK_WORKER_TIMEOUT"` environment variable to a custom
 //! timeout in seconds. The minimum value is 1 second, set to 0 or empty use the default timeout.
 
-use core::fmt;
-use std::{marker::PhantomData, path::PathBuf, pin::Pin, process::Stdio, sync::Arc};
+use std::{fmt, marker::PhantomData, path::PathBuf, pin::Pin, process::Stdio, sync::Arc};
 
 use parking_lot::Mutex;
 use zng_clone_move::{async_clmv, clmv};
@@ -128,6 +127,11 @@ enum WorkerProcess {
         worker: std::process::Child,
         stderr_tap: StderrTap,
     },
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    UnixElevated {
+        worker: std::process::Child,
+        stderr_tap: StderrTap,
+    },
     #[cfg(windows)]
     WindowsElevated { handle: usize },
 }
@@ -136,6 +140,8 @@ impl WorkerProcess {
     fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
         match self {
             WorkerProcess::Std { worker, .. } => worker.try_wait(),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            WorkerProcess::UnixElevated { worker, .. } => worker.try_wait(),
             #[cfg(windows)]
             WorkerProcess::WindowsElevated { handle } => Ok(windows_impl::try_wait(*handle, 50)?),
         }
@@ -147,8 +153,32 @@ impl WorkerProcess {
                 worker.kill()?;
                 worker.wait()
             }
+            #[cfg(target_os = "linux")]
+            WorkerProcess::UnixElevated { worker, .. } => {
+                // pkexec kills the worker process when it is killed
+                worker.kill()?;
+                worker.wait()
+            }
+            #[cfg(target_os = "macos")]
+            WorkerProcess::UnixElevated { worker, .. } => {
+                // shell script does not kill worker process when it is killed, wait 1s like Windows
+                let _ = worker.kill();
+                for _ in 0..10 {
+                    match worker.try_wait()? {
+                        Some(s) => return Ok(s),
+                        None => {
+                            std::thread::sleep(std::time::Duration::from_millis(100));
+                            continue;
+                        }
+                    }
+                }
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "cannot kill elevated process and it did not exit after 1s",
+                ))
+            }
             #[cfg(windows)]
-            WorkerProcess::WindowsElevated { handle } => match windows_impl::try_wait(*handle, 10000)? {
+            WorkerProcess::WindowsElevated { handle } => match windows_impl::try_wait(*handle, 1000)? {
                 Some(s) => Ok(s),
                 None => Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
@@ -161,6 +191,8 @@ impl WorkerProcess {
     fn into_stderr(self, remove_ansi_csi: bool) -> Txt {
         match self {
             WorkerProcess::Std { stderr_tap, .. } => stderr_tap.into_txt_blocking(remove_ansi_csi),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            WorkerProcess::UnixElevated { stderr_tap, .. } => stderr_tap.into_txt_blocking(remove_ansi_csi),
             #[cfg(windows)]
             WorkerProcess::WindowsElevated { .. } => "<cannot read stderr from elevated>".into(),
         }
@@ -173,12 +205,12 @@ impl<I: IpcValue, O: IpcValue> Worker<I, O> {
     /// Note that the current process must call [`run_worker`] at startup to actually work.
     /// You can use [`zng_env::on_process_start!`] to inject startup code.
     pub async fn start(worker_name: impl Into<Txt>) -> std::io::Result<Self> {
-        Self::start_impl(worker_name.into(), std::env::current_exe()?, &[], &[], false).await
+        Self::start_impl(worker_name.into(), std::env::current_exe()?, &[], &[], false, "").await
     }
 
     /// Start a worker process implemented in the current executable with custom env vars and args.
     pub async fn start_with(worker_name: impl Into<Txt>, env_vars: &[(&str, &str)], args: &[&str]) -> std::io::Result<Self> {
-        Self::start_impl(worker_name.into(), std::env::current_exe()?, env_vars, args, false).await
+        Self::start_impl(worker_name.into(), std::env::current_exe()?, env_vars, args, false, "").await
     }
 
     /// Start a worker process implemented in another executable with custom env vars and args.
@@ -188,10 +220,13 @@ impl<I: IpcValue, O: IpcValue> Worker<I, O> {
         env_vars: &[(&str, &str)],
         args: &[&str],
     ) -> std::io::Result<Self> {
-        Self::start_impl(worker_name.into(), worker_exe.into(), env_vars, args, false).await
+        Self::start_impl(worker_name.into(), worker_exe.into(), env_vars, args, false, "").await
     }
 }
-/// Functions that start the worker process as administrator on Windows.
+
+// TODO(breaking) refactor into Worker builder and WorkerClient(or Child) instance
+
+/// Functions that start the worker process as administrator on Windows, or as root on Linux or macOS.
 ///
 /// Note that when the app-process is already running elevated theses functions simply redirect to the normal `start`, `start_with` and
 /// `start_other`.
@@ -200,24 +235,30 @@ impl<I: IpcValue, O: IpcValue> Worker<I, O> {
 ///
 /// The input type `I` must not contains IPC resources (channels, `IpcBytes`), transferring these objects
 /// requires cloning system handles into the worker-process from the app-process, that will fail with access denied.
-/// The output type `O` could in principle contain IPC resources, but currently this panics, this might be solved upstream in the
+/// The output type `O` could in principle contain IPC resources, but currently this panics on Windows, this might be solved upstream in the
 /// `ipc-channel` crate (last reviewed v0.23.2).
 ///
 /// You can use named channels as a workaround, create a channel in any side and send only the name, connect on the other side,
 /// named channels work reliably across the privilege boundary. A workaround for `IpcBytes` is sending a cloned `Vec<u8>`, or if the payload is too
-/// big, saving to a temporary file and sending only the file path, if your security constrains allow it.
-#[cfg(windows)]
+/// big, saving to a temporary file and sending only the file path, if your security constrains allow it. Note that on macOS named channels
+/// must be created on the worker-process (the root process).
+///
+/// On Unix (Linux and macOS) a `/tmp` directory is used to pass the worker input/output channel names, this can fail if the root instance runs
+/// in an isolated mount namespace, such as a PrivateTmp service or a container, this is unlikely to affect normal desktop or CLI apps, but if you
+/// are targeting such an environment a workaround would be to use the normal `start_other` instead, with a proxy executable that negotiations the
+/// elevation of the worker instance.
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 impl<I: IpcValue, O: IpcValue> Worker<I, O> {
-    /// Start a worker process with administrator rights.
+    /// Start a worker process with administrator/root rights.
     ///
     /// Apart from requesting admin rights this worker will behave like [`start`].
     ///
     /// [`start`]: Self::start
     pub async fn start_elevated(worker_name: impl Into<Txt>) -> std::io::Result<Self> {
-        Self::start_impl(worker_name.into(), std::env::current_exe()?, &[], &[], true).await
+        Self::start_impl(worker_name.into(), std::env::current_exe()?, &[], &[], true, "").await
     }
 
-    /// Start a worker process with administrator rights, custom env vars and args.
+    /// Start a worker process with administrator/root rights, custom env vars and args.
     ///
     /// Note that only `env_vars` are set on the elevated worker process, the system does not copy variables set on the current process
     /// to the worker process, unless the current process is already running as administrator. The `env_vars` are set on the worker process
@@ -227,10 +268,10 @@ impl<I: IpcValue, O: IpcValue> Worker<I, O> {
     ///
     /// [`start_with`]: Self::start_with
     pub async fn start_with_elevated(worker_name: impl Into<Txt>, env_vars: &[(&str, &str)], args: &[&str]) -> std::io::Result<Self> {
-        Self::start_impl(worker_name.into(), std::env::current_exe()?, env_vars, args, true).await
+        Self::start_impl(worker_name.into(), std::env::current_exe()?, env_vars, args, true, "").await
     }
 
-    /// Start a custom worker process with administrator rights.
+    /// Start a custom worker process with administrator/root rights.
     ///
     /// The same `env_vars` restrictions documented in `start_with_elevated` apply here.
     pub async fn start_other_elevated(
@@ -239,31 +280,110 @@ impl<I: IpcValue, O: IpcValue> Worker<I, O> {
         env_vars: &[(&str, &str)],
         args: &[&str],
     ) -> std::io::Result<Self> {
-        Self::start_impl(worker_name.into(), worker_exe.into(), env_vars, args, true).await
+        Self::start_impl(worker_name.into(), worker_exe.into(), env_vars, args, true, "").await
+    }
+
+    /// Start a worker process with root rights, custom env vars and args, and a custom prompt message.
+    ///
+    /// This is like [`start_with_elevated`] but shows the `custom_prompt` on the macOS security screen.
+    ///
+    /// [`start_with_elevated`]: Self::start_with_elevated
+    pub async fn start_with_elevated_prompt(
+        worker_name: impl Into<Txt>,
+        env_vars: &[(&str, &str)],
+        args: &[&str],
+        custom_prompt: &str,
+    ) -> std::io::Result<Self> {
+        Self::start_impl(worker_name.into(), std::env::current_exe()?, env_vars, args, true, custom_prompt).await
+    }
+
+    /// Start a custom worker process with root rights and a custom prompt message.
+    ///
+    /// This is like [`start_other_elevated`] but shows the `custom_prompt` on the macOS security screen.
+    ///
+    /// [`start_other_elevated`]: Self::start_other_elevated
+    pub async fn start_other_elevated_prompt(
+        worker_name: impl Into<Txt>,
+        worker_exe: impl Into<PathBuf>,
+        env_vars: &[(&str, &str)],
+        args: &[&str],
+        custom_prompt: &str,
+    ) -> std::io::Result<Self> {
+        Self::start_impl(worker_name.into(), worker_exe.into(), env_vars, args, true, custom_prompt).await
     }
 }
 impl<I: IpcValue, O: IpcValue> Worker<I, O> {
-    async fn start_impl(worker_name: Txt, exe: PathBuf, env_vars: &[(&str, &str)], args: &[&str], elevate: bool) -> std::io::Result<Self> {
+    async fn start_impl(
+        worker_name: Txt,
+        exe: PathBuf,
+        env_vars: &[(&str, &str)],
+        args: &[&str],
+        elevate: bool,
+        custom_elevate_prompt: &str,
+    ) -> std::io::Result<Self> {
         let exe = dunce::canonicalize(exe)?;
+
+        let elevate = cfg_select! {
+            windows => elevate && windows_impl::is_running_as_admin() != Ok(true),
+            target_os = "linux" => elevate && linux_impl::is_running_as_root().ok() != Some(true),
+            target_os = "macos" => elevate && macos_impl::is_running_as_root().ok() != Some(true),
+            _ => false,
+        };
+
+        #[cfg(not(target_os = "macos"))]
+        let _ = custom_elevate_prompt;
 
         // use two named channels instead of a single temporary one that sends channels
         // because elevated workers can only connect with named channels
-        let request_sender = NamedIpcSender::<Request<I>>::new()?;
-        let response_receiver = NamedIpcReceiver::<Response<O>>::new()?;
-
-        let server_names = format!("{}-zng-worker-{}", request_sender.name(), response_receiver.name());
+        //
+        // on macOS root channels need to be created on the worker-process
+        cfg_select! {
+            target_os = "macos" => {
+                let request_sender;
+                let response_receiver;
+                let server_names;
+                if elevate {
+                    request_sender = None;
+                    response_receiver = None;
+                    server_names = None;
+                } else {
+                    request_sender = Some(NamedIpcSender::<Request<I>>::new()?);
+                    response_receiver = Some(NamedIpcReceiver::<Response<O>>::new()?);
+                    server_names = Some(format!("{}-zng-worker-{}", request_sender.as_ref().unwrap().name(), response_receiver.as_ref().unwrap().name()));
+                }
+            }
+            _ => {
+                let request_sender = NamedIpcSender::<Request<I>>::new()?;
+                let response_receiver = NamedIpcReceiver::<Response<O>>::new()?;
+                let server_names = format!("{}-zng-worker-{}", request_sender.name(), response_receiver.name());
+            }
+        }
 
         // in !elevate runs these vars and `env_vars` are set on the std Command
         // in elevate these vars are written to `init_vars_path` and `env_vars` is send over channel
         //  to avoid potentially writing secrets to disk
-        let worker_env_vars = &[
-            (WORKER_VERSION, crate::process::worker::VERSION),
-            (WORKER_SERVER, server_names.as_str()),
-            (WORKER_NAME, worker_name.as_str()),
-        ];
+        let worker_env_vars = cfg_select! {
+            target_os = "macos" => if elevate {
+                &[
+                    (WORKER_VERSION, crate::process::worker::VERSION),
+                    (WORKER_NAME, worker_name.as_str()),
+                ][..]
+            } else {
+                &[
+                    (WORKER_VERSION, crate::process::worker::VERSION),
+                    (WORKER_SERVER, server_names.as_ref().unwrap().as_str()),
+                    (WORKER_NAME, worker_name.as_str()),
+                ][..]
+            },
+            _ => &[
+                (WORKER_VERSION, crate::process::worker::VERSION),
+                (WORKER_SERVER, server_names.as_str()),
+                (WORKER_NAME, worker_name.as_str()),
+            ]
+        };
 
-        #[cfg(windows)]
-        let elevate = elevate && windows_impl::is_running_as_admin() != Ok(true);
+        #[cfg(target_os = "macos")]
+        let mut channel_names = None;
 
         let (mut worker, elevated_env_vars) = if elevate {
             #[cfg(windows)]
@@ -274,7 +394,82 @@ impl<I: IpcValue, O: IpcValue> Worker<I, O> {
                 let env_vars = env_vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
                 (WorkerProcess::WindowsElevated { handle }, env_vars)
             }
-            #[cfg(not(windows))]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            {
+                #[cfg(target_os = "linux")]
+                let (_lock, init_path) = linux_impl::lock_write_init_vars(&exe, worker_env_vars)?;
+                #[cfg(target_os = "macos")]
+                let (_lock, init_path, channels_path) = macos_impl::lock_write_init_vars(&exe, worker_env_vars)?;
+
+                #[cfg(target_os = "linux")]
+                let mut elevator = linux_impl::worker_elevator(exe, args);
+                #[cfg(target_os = "macos")]
+                let mut elevator = macos_impl::worker_elevator(exe, args, custom_elevate_prompt);
+
+                let mut elevator = blocking::unblock(move || elevator.spawn()).await?;
+                let stderr_tap = StderrTap::new_blocking(elevator.stderr.take().unwrap());
+
+                // wait user answer to password dialog (5 minutes)
+                let max_time = 5.minutes().as_millis() / 100;
+                for time in 0..=max_time {
+                    crate::deadline(100.ms()).await;
+                    if !init_path.exists() {
+                        // worker is running
+                        break;
+                    }
+                    if let Some(s) = elevator.try_wait()? {
+                        let stderr = stderr_tap.into_txt(true).await;
+                        #[cfg(target_os = "macos")]
+                        let is_cancel = matches!(s.code(), Some(1)) && stderr.contains("User canceled");
+                        #[cfg(target_os = "linux")]
+                        let is_cancel = matches!(s.code(), Some(126));
+                        return Err(if is_cancel {
+                            std::io::Error::new(
+                                std::io::ErrorKind::PermissionDenied,
+                                "cannot spawn elevated worker, user cancelled prompt",
+                            )
+                        } else {
+                            std::io::Error::other(format!("cannot spawn elevated worker\nexit code: {s:?}\nstderr:\n{stderr}"))
+                        });
+                    }
+                    if time == max_time {
+                        use std::fmt::Write as _;
+                        let mut msg = "elevated worker did not spawn after 5min".to_owned();
+                        if let Err(e) = elevator.kill() {
+                            write!(&mut msg, "\nkill error: {e:?}").unwrap();
+                        }
+                        let r = elevator.wait();
+                        let stderr = stderr_tap.into_txt(true).await;
+                        write!(&mut msg, "\nkill result: {r:?}\nstderr:\n{stderr}").unwrap();
+                        return Err(std::io::Error::other(msg));
+                    }
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    use std::io::BufRead as _;
+                    channel_names = Some({
+                        let f = std::fs::File::open(channels_path)?;
+                        let line = std::io::BufReader::new(f)
+                            .lines()
+                            .next()
+                            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "expected channel names"))??;
+                        let (a, b) = line
+                            .split_once("-zng-worker-")
+                            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "expected channel names"))?;
+                        (a.to_owned(), b.to_owned())
+                    });
+                }
+
+                let env_vars = env_vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+                (
+                    WorkerProcess::UnixElevated {
+                        worker: elevator,
+                        stderr_tap,
+                    },
+                    env_vars,
+                )
+            }
+            #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
             unreachable!();
         } else {
             let mut worker = std::process::Command::new(exe);
@@ -285,7 +480,7 @@ impl<I: IpcValue, O: IpcValue> Worker<I, O> {
                 worker.arg(arg);
             }
 
-            worker.stderr(Stdio::piped());
+            worker.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
 
             let mut worker = blocking::unblock(move || worker.spawn()).await?;
 
@@ -304,12 +499,37 @@ impl<I: IpcValue, O: IpcValue> Worker<I, O> {
             _ => 10,
         };
 
-        let mut request_sender = request_sender.connect_deadline(timeout.secs()).await;
-        let mut response_receiver = if let Err(e) = &request_sender {
-            Err(e.clone())
-        } else {
-            response_receiver.connect_deadline(timeout.secs()).await
-        };
+        cfg_select! {
+            target_os = "macos" => {
+                let req;
+                let resp;
+                if let Some((s, r)) = channel_names {
+                    req = IpcSender::connect(s);
+                    resp = if let Err(e) = &req {
+                        Err(e.clone())
+                    } else {
+                        IpcReceiver::connect(r)
+                    };
+                } else {
+                    req = request_sender.unwrap().connect_deadline(timeout.secs()).await;
+                    resp = if let Err(e) = &req {
+                        Err(e.clone())
+                    } else {
+                        response_receiver.unwrap().connect_deadline(timeout.secs()).await
+                    };
+                }
+                let mut request_sender = req;
+                let mut response_receiver = resp;
+            }
+            _ => {
+                let mut request_sender = request_sender.connect_deadline(timeout.secs()).await;
+                let mut response_receiver = if let Err(e) = &request_sender {
+                    Err(e.clone())
+                } else {
+                    response_receiver.connect_deadline(timeout.secs()).await
+                };
+            }
+        }
 
         // elevated connection may need to set env vars, take opportunity to test/warmup the channels
         // as channels across privilege boundaries have, this way if it will fail at least it
@@ -563,16 +783,38 @@ where
     F: Future<Output = O> + Send + 'static,
 {
     let name = worker_name.into();
-    if let Some((request_channel, response_channel)) = run_worker_server(&name) {
+    if let Some((request_channel, response_channel, elevated)) = run_worker_server(&name, false) {
         // SAFETY: the process is just initing
         unsafe { std::env::set_var("RUST_BACKTRACE", "full") };
 
         zng_env::init_process_name(zng_txt::formatx!("worker-process ({name}, {})", std::process::id()));
 
-        let mut request_receiver =
-            IpcReceiver::connect(request_channel).unwrap_or_else(|e| panic!("failed to connect to '{name}' init channel, {e}"));
-        let mut response_sender =
-            IpcSender::connect(response_channel).unwrap_or_else(|e| panic!("failed to connect to '{name}' init channel, {e}"));
+        cfg_select! {
+            target_os = "macos" => {
+                let recv;
+                let sender;
+                if elevated {
+                    debug_assert!(request_channel.is_empty() && response_channel.is_empty());
+                    let rx = NamedIpcReceiver::<Request<I>>::new().unwrap_or_else(|e| panic!("failed to create channel, {e}"));
+                    let sx = NamedIpcSender::<Response<O>>::new().unwrap_or_else(|e| panic!("failed to create channel, {e}"));
+                    macos_impl::write_channels(rx.name(), sx.name()).unwrap_or_else(|e| panic!("failed to write channels, {e}"));
+                    recv = rx.connect_blocking();
+                    sender = sx.connect_blocking();
+                } else {
+                    recv = IpcReceiver::connect(request_channel);
+                    sender = IpcSender::connect(response_channel);
+                }
+                let mut request_receiver = recv.unwrap_or_else(|e| panic!("failed to connect to '{name}' init channel, {e}"));
+                let mut response_sender = sender.unwrap_or_else(|e| panic!("failed to connect to '{name}' init channel, {e}"));
+            }
+            _ => {
+                let _ = elevated;
+                let mut request_receiver =
+                    IpcReceiver::connect(request_channel).unwrap_or_else(|e| panic!("failed to connect to '{name}' init channel, {e}"));
+                let mut response_sender =
+                    IpcSender::connect(response_channel).unwrap_or_else(|e| panic!("failed to connect to '{name}' init channel, {e}"));
+            }
+        }
 
         let handler = Arc::new(handler);
 
@@ -610,7 +852,8 @@ where
         zng_env::exit(0);
     }
 }
-fn run_worker_server(worker_name: &str) -> Option<(String, String)> {
+
+fn run_worker_server(worker_name: &str, elevated: bool) -> Option<(String, String, bool)> {
     if let Ok(w_name) = std::env::var(WORKER_NAME)
         && let Ok(version) = std::env::var(WORKER_VERSION)
         && let Ok(server_name) = std::env::var(WORKER_SERVER)
@@ -624,7 +867,7 @@ fn run_worker_server(worker_name: &str) -> Option<(String, String)> {
         }
 
         if let Some((s, r)) = server_name.split_once("-zng-worker-") {
-            Some((s.to_owned(), r.to_owned()))
+            Some((s.to_owned(), r.to_owned(), elevated))
         } else {
             eprintln!("worker '{worker_name}' has invalid server name");
             zng_env::exit(i32::from_le_bytes(*b"vapi"));
@@ -634,7 +877,23 @@ fn run_worker_server(worker_name: &str) -> Option<(String, String)> {
         if let Ok(true) = windows_impl::is_running_as_admin()
             && let Ok(true) = windows_impl::take_init_vars()
         {
-            return run_worker_server(worker_name);
+            return run_worker_server(worker_name, true);
+        }
+        #[cfg(target_os = "linux")]
+        if let Ok(true) = (linux_impl::is_running_as_root())
+            && let Ok(true) = (linux_impl::take_init_vars())
+        {
+            return run_worker_server(worker_name, true);
+        }
+        #[cfg(target_os = "macos")]
+        if let Ok(true) = macos_impl::is_running_as_root()
+            && let Ok(true) = macos_impl::take_init_vars()
+        {
+            // SAFETY: this is just a signal for inverted init that is read on the same thread recursive
+            unsafe {
+                std::env::set_var(WORKER_SERVER, "-zng-worker-");
+            }
+            return run_worker_server(worker_name, true);
         }
 
         None
@@ -735,6 +994,225 @@ enum Response<O> {
 zng_unique_id::unique_id_64! {
     #[derive(serde::Serialize, serde::Deserialize)]
     struct RequestId;
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod unix_impl {
+    use std::{
+        fs,
+        hash::{Hash as _, Hasher as _},
+        io::{self, BufRead as _, Write as _},
+        os::unix::fs::MetadataExt as _,
+        path::{Path, PathBuf},
+    };
+
+    pub fn is_running_as_root() -> io::Result<bool> {
+        // SAFETY: basic unix system call
+        unsafe extern "C" {
+            fn geteuid() -> u32;
+        }
+        Ok(unsafe { geteuid() } == 0)
+    }
+
+    // Both `pkexec` and `osascript` don't provide the the actual worker process ID on spawn,
+    // so we can't use it to disambiguate. That means we need the same path for potentially multiple
+    // workers, the solution is:
+    //
+    // - app-process creates all $runas_stage_dir/.lock and locks
+    // - app-process creates $runas_stage_dir/init with vars
+    // - app-process spawns worker-process
+    // - system shows shows password dialog
+    // - worker-process spawns and deletes $runas_stage_dir/init
+    // - app-process detects that and unlocks, cleanup
+    // - OR user cancels, app-process detects that (from exit code/stderr) and removes init, unlocks, cleanup
+    // - OR app-process timeout, kill the spawn (removes password dialog?), cleanup
+    //
+    // path needs to be globally unique, same issue as Windows, can't trust TEMP is not different elevated,
+    // unfortunately there no way to avoid a PrivateTmp type of issue where root's /tmp is a different mount namespace,
+    // this limitation is documented
+    pub(crate) fn stage_dir() -> PathBuf {
+        PathBuf::from("/tmp/zng-task-worker-runas")
+    }
+    pub(crate) struct InitVarsGuard {
+        _lock: Option<fs::File>,
+        lock_path: PathBuf,
+    }
+    impl Drop for InitVarsGuard {
+        fn drop(&mut self) {
+            // unlink $stage_dir/hash/id
+            let _ = fs::remove_file(&self.lock_path);
+            // unlink $stage_dir/hash if empty
+            let hash_dir = self.lock_path.parent().unwrap();
+            let _ = fs::remove_dir(hash_dir);
+            // unlink $stage_dir if empty
+            let _ = fs::remove_dir(hash_dir.parent().unwrap());
+
+            if let Err(e) = self._lock.take().unwrap().unlock() {
+                tracing::error!("cannot unlock init vars, {e}");
+            }
+        }
+    }
+
+    pub(crate) fn lock_write_init_vars(bin_path: &Path, env: &[(&str, &str)]) -> io::Result<(InitVarsGuard, PathBuf)> {
+        let mut s = std::hash::DefaultHasher::new();
+        bin_path.hash(&mut s);
+        let hash = s.finish();
+
+        let stage_dir = stage_dir().join(format!("{hash:x}"));
+        fs::create_dir_all(&stage_dir)?;
+
+        let lock_path = stage_dir.join("lock");
+        let lock_file = loop {
+            fs::create_dir_all(&stage_dir)?;
+
+            let file = match fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&lock_path)
+            {
+                Ok(f) => f,
+                // previous guard removed file before we lock
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+
+            file.lock()?;
+
+            // verify the .lock was not unlinked while we waited
+            let fd_meta = file.metadata()?;
+            match fs::metadata(&lock_path) {
+                Ok(path_meta) if fd_meta.dev() == path_meta.dev() && fd_meta.ino() == path_meta.ino() => {
+                    break file;
+                }
+                _ => continue,
+            }
+        };
+
+        let guard = InitVarsGuard {
+            _lock: Some(lock_file),
+            lock_path,
+        };
+
+        let init_path = stage_dir.join("init");
+        let init = fs::File::create(&init_path)?;
+        let mut init = io::BufWriter::new(init);
+        for (key, value) in env {
+            init.write_fmt(format_args!("{key}={value}\n"))?;
+        }
+
+        Ok((guard, init_path))
+    }
+
+    pub(crate) fn take_init_vars() -> std::io::Result<bool> {
+        let bin_path = std::env::current_exe()?;
+        let mut s = std::hash::DefaultHasher::new();
+        bin_path.hash(&mut s);
+        let hash = s.finish();
+
+        let init_path = stage_dir().join(format!("{hash:x}/init"));
+        let init = fs::File::open(&init_path)?;
+        for line in io::BufReader::new(init).lines() {
+            let line = line?;
+            let (key, value) = line.split_once('=').unwrap();
+            assert!(key.starts_with("ZNG_TASK_IPC_WORKER_"), "");
+            // SAFETY: the process is just initing
+            unsafe {
+                std::env::set_var(key, value);
+            }
+        }
+        let _ = fs::remove_file(init_path);
+
+        Ok(true)
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux_impl {
+    use std::{path::PathBuf, process::Stdio};
+
+    pub use super::unix_impl::*;
+
+    /// Special exit codes
+    ///
+    /// - 126 user cancelled
+    /// - 127  no pkexec or auth fails
+    pub fn worker_elevator(bin_path: PathBuf, args: &[&str]) -> std::process::Command {
+        let mut cmd = std::process::Command::new("pkexec");
+        cmd.arg(bin_path)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        cmd
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos_impl {
+    use std::{
+        hash::{Hash as _, Hasher as _},
+        io,
+        path::{Path, PathBuf},
+        process::Stdio,
+    };
+
+    pub use super::unix_impl::*;
+
+    pub(crate) fn lock_write_init_vars(bin_path: &Path, env: &[(&str, &str)]) -> io::Result<(InitVarsGuard, PathBuf, PathBuf)> {
+        let (guard, init_path) = super::unix_impl::lock_write_init_vars(bin_path, env)?;
+        let channels_path = init_path.with_file_name("names");
+        Ok((guard, init_path, channels_path))
+    }
+
+    pub(crate) fn write_channels(request: &str, response: &str) -> io::Result<()> {
+        let bin_path = std::env::current_exe()?;
+        let mut s = std::hash::DefaultHasher::new();
+        bin_path.hash(&mut s);
+        let hash = s.finish();
+        let channels_path = stage_dir().join(format!("{hash:x}/names"));
+        std::fs::write(channels_path, format!("{request}-zng-worker-{response}").as_bytes())
+    }
+
+    /// Special exit code:
+    ///
+    /// - 1 and stderr contains "User canceled. (-128)" when user cancels
+    pub fn worker_elevator(bin_path: PathBuf, args: &[&str], custom_prompt: &str) -> std::process::Command {
+        // osascript executes an AppleScript string. Because `do shell script` runs via `/bin/sh`,
+        // we must shell-escape the binary path and arguments, then escape quotes/backslashes for AppleScript.
+        let mut shell_cmd = shell_escape(bin_path.to_str().unwrap_or_default());
+        for arg in args {
+            shell_cmd.push(' ');
+            shell_cmd.push_str(&shell_escape(arg));
+        }
+
+        let custom_prompt = if custom_prompt.is_empty() {
+            String::new()
+        } else {
+            format!(" with prompt \"{}\"", escape_applescript(custom_prompt))
+        };
+        let applescript = format!(
+            "do shell script \"{}\"{custom_prompt} with administrator privileges",
+            escape_applescript(&shell_cmd)
+        );
+
+        let mut cmd = std::process::Command::new("osascript");
+        cmd.arg("-e")
+            .arg(applescript)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        cmd
+    }
+    fn shell_escape(s: &str) -> String {
+        // Single-quoting in POSIX sh safely escapes everything except single quotes themselves
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+    fn escape_applescript(s: &str) -> String {
+        // Inside AppleScript double-quoted strings, backslashes and double quotes must be escaped
+        s.replace('\\', "\\\\").replace('"', "\\\"")
+    }
 }
 
 #[cfg(windows)]
