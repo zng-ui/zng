@@ -251,6 +251,14 @@ pub enum SetupTaskError {
     Io(Vec<(PathBuf, Arc<std::io::Error>)>),
     /// Other errors.
     Other(Vec<Arc<dyn Error + Send + Sync>>),
+    /// Task needs root/admin access to apply, run it again in the elevated worker to apply.
+    ///
+    /// Tasks should return this as early as possible, without doing any changes. In particular,
+    /// if elevation is only required for [`SetupTask::install`] it should return this error in [`SetupTask::prepare_install`]
+    /// too, this is so the [`SETUP`] service can request root access before any changes take place.
+    ///
+    /// [`SETUP`]: crate::SETUP
+    RetryElevated,
 }
 impl SetupTaskError {
     /// New `Io` error with a single entry.
@@ -305,9 +313,9 @@ impl PartialEq for SetupTaskError {
 impl fmt::Display for SetupTaskError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            SetupTaskError::CorruptedTaskData(e) => write!(f, "corrupted task data, {e}"),
-            SetupTaskError::UnknownType(t) => write!(f, "unknown task type {t}"),
-            SetupTaskError::Io(e) => {
+            Self::CorruptedTaskData(e) => write!(f, "corrupted task data, {e}"),
+            Self::UnknownType(t) => write!(f, "unknown task type {t}"),
+            Self::Io(e) => {
                 let tab = if e.len() > 1 { "   " } else { "" };
                 let mut sep = "";
                 if e.len() > 1 {
@@ -320,7 +328,7 @@ impl fmt::Display for SetupTaskError {
                 }
                 if e.is_empty() { write!(f, "unknown io error") } else { Ok(()) }
             }
-            SetupTaskError::Other(e) => {
+            Self::Other(e) => {
                 let tab = if e.len() > 1 { "   " } else { "" };
                 let mut sep = "";
                 if e.len() > 1 {
@@ -332,16 +340,18 @@ impl fmt::Display for SetupTaskError {
                 }
                 if e.is_empty() { write!(f, "unknown error") } else { Ok(()) }
             }
+            Self::RetryElevated => write!(f, "retry elevated"),
         }
     }
 }
 impl Error for SetupTaskError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            SetupTaskError::CorruptedTaskData(e) => Some(&**e),
+            Self::CorruptedTaskData(e) => Some(&**e),
             Self::UnknownType(_) => None,
             Self::Io(e) => Some(&e.first()?.1),
-            SetupTaskError::Other(e) => Some(&**e.first()?),
+            Self::Other(e) => Some(&**e.first()?),
+            Self::RetryElevated => None,
         }
     }
 }

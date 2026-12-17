@@ -9,6 +9,7 @@ All notable changes to this project are documented in this file.
 * Implement entry source cleanup for `cargo zng res --tool tar`.
     - `[[entry]]` now has an optional `remove` value.
     - Now supports `name = "/"` for dir path, same behavior as `"/*"` but source dir is removed.
+* Add `zng::task::process::is_elevated`.
 * Implement `Worker::start_elevated` to run worker process as root on Linux and macOS.
 
 ## 0.26.3

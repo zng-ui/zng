@@ -324,9 +324,9 @@ impl<I: IpcValue, O: IpcValue> Worker<I, O> {
         let exe = dunce::canonicalize(exe)?;
 
         let elevate = cfg_select! {
-            windows => elevate && windows_impl::is_running_as_admin() != Ok(true),
-            target_os = "linux" => elevate && linux_impl::is_running_as_root().ok() != Some(true),
-            target_os = "macos" => elevate && macos_impl::is_running_as_root().ok() != Some(true),
+            windows => elevate && super::is_elevated().ok() != Some(true),
+            target_os = "linux" => elevate && super::is_elevated().ok() != Some(true),
+            target_os = "macos" => elevate && super::is_elevated().ok() != Some(true),
             _ => false,
         };
 
@@ -874,19 +874,19 @@ fn run_worker_server(worker_name: &str, elevated: bool) -> Option<(String, Strin
         }
     } else {
         #[cfg(windows)]
-        if let Ok(true) = windows_impl::is_running_as_admin()
+        if let Ok(true) = super::is_elevated()
             && let Ok(true) = windows_impl::take_init_vars()
         {
             return run_worker_server(worker_name, true);
         }
         #[cfg(target_os = "linux")]
-        if let Ok(true) = (linux_impl::is_running_as_root())
+        if let Ok(true) = (super::is_elevated())
             && let Ok(true) = (linux_impl::take_init_vars())
         {
             return run_worker_server(worker_name, true);
         }
         #[cfg(target_os = "macos")]
-        if let Ok(true) = macos_impl::is_running_as_root()
+        if let Ok(true) = super::is_elevated()
             && let Ok(true) = macos_impl::take_init_vars()
         {
             // SAFETY: this is just a signal for inverted init that is read on the same thread recursive
@@ -1005,14 +1005,6 @@ mod unix_impl {
         os::unix::fs::MetadataExt as _,
         path::{Path, PathBuf},
     };
-
-    pub fn is_running_as_root() -> io::Result<bool> {
-        // SAFETY: basic unix system call
-        unsafe extern "C" {
-            fn geteuid() -> u32;
-        }
-        Ok(unsafe { geteuid() } == 0)
-    }
 
     // Both `pkexec` and `osascript` don't provide the the actual worker process ID on spawn,
     // so we can't use it to disambiguate. That means we need the same path for potentially multiple
@@ -1217,7 +1209,7 @@ mod macos_impl {
 
 #[cfg(windows)]
 mod windows_impl {
-    use std::ffi::{OsStr, c_void};
+    use std::ffi::OsStr;
     use std::io::{BufRead, Write};
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::process::ExitStatusExt as _;
@@ -1225,37 +1217,13 @@ mod windows_impl {
     use std::process::ExitStatus;
 
     use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, WAIT_OBJECT_0};
-    use windows::Win32::Security;
     use windows::Win32::System::Com::CoTaskMemFree;
-    use windows::Win32::System::Threading::{GetCurrentProcess, GetExitCodeProcess, GetProcessId, OpenProcessToken, WaitForSingleObject};
+    use windows::Win32::System::Threading::{GetExitCodeProcess, GetProcessId, WaitForSingleObject};
     use windows::Win32::UI::Shell::{
         FOLDERID_ProgramData, KF_FLAG_CREATE, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, SHGetKnownFolderPath, ShellExecuteExW,
     };
     use windows::core::{PCWSTR, Result as WinResult};
     use windows_core::Error;
-
-    /// Checks whether the current process token is elevated.
-    pub fn is_running_as_admin() -> WinResult<bool> {
-        unsafe {
-            let h_process = GetCurrentProcess();
-            let mut h_token = HANDLE::default();
-            OpenProcessToken(h_process, Security::TOKEN_QUERY, &mut h_token)?;
-
-            let mut ret_len: u32 = 0;
-            let mut token_info: Security::TOKEN_ELEVATION = std::mem::zeroed();
-            let res = Security::GetTokenInformation(
-                h_token,
-                Security::TokenElevation,
-                Some(std::ptr::addr_of_mut!(token_info).cast::<c_void>()),
-                size_of::<Security::TOKEN_ELEVATION>() as u32,
-                &mut ret_len,
-            );
-            let _ = CloseHandle(h_token);
-            res?;
-
-            Ok(token_info.TokenIsElevated != 0)
-        }
-    }
 
     /// Spawns the worker elevated via `runas` with only non-secret CLI arguments
     /// (such as the IPC channel name).
