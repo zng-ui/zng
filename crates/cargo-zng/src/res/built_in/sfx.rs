@@ -46,6 +46,8 @@ The request file:
    | compress = "zstd"
    | # file to include
    | file = "./data.tar"
+   | # optional remove file after sfx build
+   | # remove = true
    | 
    | [sign]
    | # optional, code sign the sfx exe
@@ -238,7 +240,20 @@ pub(super) fn sfx() {
     target.set_extension(output.extension().unwrap_or_default());
     fs::rename(output, target).unwrap_or_else(|e| fatal!("cannot finalize build, {e}"));
 
-    fs::remove_dir_all(tmp).unwrap_or_else(|e| fatal!("cannot cleanup, {e}"));
+    if let Err(e) = fs::remove_dir_all(tmp)
+        && !matches!(e.kind(), io::ErrorKind::NotFound)
+    {
+        error!("cannot cleanup build, {e}");
+    }
+
+    for d in &request.data {
+        if d.remove
+            && let Err(e) = fs::remove_file(&d.file)
+            && !matches!(e.kind(), io::ErrorKind::NotFound)
+        {
+            error!("cannot remove `{}`, {e}", d.file.display());
+        }
+    }
 }
 
 fn parse_compress(rustc_target: &str, compress: &str) -> Compression {
@@ -309,6 +324,8 @@ struct Data {
     #[serde(default = "default_compress")]
     compress: String,
     file: PathBuf,
+    #[serde(default)]
+    remove: bool,
 }
 fn default_compress() -> String {
     "zstd".to_owned()
