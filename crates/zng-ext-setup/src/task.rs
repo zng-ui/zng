@@ -251,14 +251,6 @@ pub enum SetupTaskError {
     Io(Vec<(PathBuf, Arc<std::io::Error>)>),
     /// Other errors.
     Other(Vec<Arc<dyn Error + Send + Sync>>),
-    /// Task needs root/admin access to apply, run it again in the elevated worker to apply.
-    ///
-    /// Tasks should return this as early as possible, without doing any changes. In particular,
-    /// if elevation is only required for [`SetupTask::install`] it should return this error in [`SetupTask::prepare_install`]
-    /// too, this is so the [`SETUP`] service can request root access before any changes take place.
-    ///
-    /// [`SETUP`]: crate::SETUP
-    RetryElevated,
 }
 impl SetupTaskError {
     /// New `Io` error with a single entry.
@@ -340,7 +332,6 @@ impl fmt::Display for SetupTaskError {
                 }
                 if e.is_empty() { write!(f, "unknown error") } else { Ok(()) }
             }
-            Self::RetryElevated => write!(f, "retry elevated"),
         }
     }
 }
@@ -351,7 +342,6 @@ impl Error for SetupTaskError {
             Self::UnknownType(_) => None,
             Self::Io(e) => Some(&e.first()?.1),
             Self::Other(e) => Some(&**e.first()?),
-            Self::RetryElevated => None,
         }
     }
 }
