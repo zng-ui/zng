@@ -48,9 +48,13 @@ If 'name' ends with "/*" the selected files and dirs are named in this TAR dir.
 
 All 'name' paths are relative to the TAR root, "/foo" is packed as "foo".
 
-If 'remove' is true and compression succeeds permanently deletes all matched files and all
-matched empty directories (after file remove). If the path is a glob the root part is not
-removed, example: "bin/*" will remove "bin/dir/file" and "bin/dir", but will not remove "bin".
+If 'remove' is true and compression succeeds all matched files and directories are removed,
+files are removed first, then empty directories.
+
+If the path is a glob the prefix part is not removed, example: "bin/*" will not remove "bin".
+
+If the path is a dir, example "staging", and the name is just "/" the entries will pack the
+same as path "staging/*" with name "/*", but the dir can be removed.
 
 [filter] — Optional lossless transform to apply to the TAR
 bcj — Branch/Call/Jump filter that optimizes compression of binary code files.
@@ -82,7 +86,7 @@ pub(super) fn tar() {
     let target = fs::File::create(&target).unwrap_or_else(|e| fatal!("{e}"));
     let mut target: Box<dyn WriteFinish> = Box::new(target);
 
-    let tar_entries = collect_tar_entries(request.entries);
+    let (tar_entries, root_dir_source) = collect_tar_entries(request.entries);
 
     if let Some(zstd) = request.zstd
         && zstd.level != 0
@@ -125,6 +129,11 @@ pub(super) fn tar() {
 
     let mut remove_files = vec![];
     let mut remove_dirs = vec![];
+
+    if let Some(dir) = root_dir_source {
+        // source dir named just "/"
+        remove_dirs.push(dir);
+    }
 
     for entry in tar_entries {
         println!("{}", entry.name);
@@ -171,8 +180,9 @@ struct TarEntry {
     header: ::tar::Header,
     remove: bool,
 }
-fn collect_tar_entries(entries: Vec<Entry>) -> Vec<TarEntry> {
+fn collect_tar_entries(entries: Vec<Entry>) -> (Vec<TarEntry>, Option<PathBuf>) {
     let mut tar = Vec::with_capacity(entries.len());
+    let mut root_dir_source = None;
     let mut names = HashSet::new();
     for entry in entries {
         let mut name = entry.name.as_str();
@@ -191,9 +201,15 @@ fn collect_tar_entries(entries: Vec<Entry>) -> Vec<TarEntry> {
         if name_is_prefix {
             name = &name[..name.len() - "/*".len()];
         }
+        let mut name_is_root = false;
         if name.starts_with('/') {
             name = &name["/".len()..];
+            if name.is_empty() {
+                name_is_root = true;
+            }
         }
+        let name_is_root = name_is_root;
+
         if name.contains('*') {
             error!("name can only contain * in suffix /*");
             continue;
@@ -219,6 +235,9 @@ fn collect_tar_entries(entries: Vec<Entry>) -> Vec<TarEntry> {
                 } else {
                     if name.ends_with('/') {
                         error!("matched file, but name ends with /");
+                        continue;
+                    } else if name_is_root {
+                        error!("matched file, but name is /");
                         continue;
                     }
                     name.to_owned()
@@ -247,6 +266,11 @@ fn collect_tar_entries(entries: Vec<Entry>) -> Vec<TarEntry> {
                     remove: entry.remove,
                 });
             } else if glob_entry.is_dir() {
+                if name_is_root && !tar.is_empty() {
+                    error!("/ dir already defined, entries overwritten");
+                    tar.clear();
+                }
+
                 let dir_prefix = if name_is_prefix {
                     glob_entry.parent().unwrap_or_else(|| Path::new(""))
                 } else {
@@ -255,8 +279,12 @@ fn collect_tar_entries(entries: Vec<Entry>) -> Vec<TarEntry> {
 
                 for dir_entry in walkdir::WalkDir::new(&glob_entry).follow_links(false) {
                     let dir_entry = dir_entry.unwrap_or_else(|e| fatal!("{e}"));
-                    let dir_entry = dir_entry.path();
 
+                    if name_is_root && dir_entry.depth() == 0 {
+                        continue;
+                    }
+
+                    let dir_entry = dir_entry.path();
                     if dir_entry.is_file() || dir_entry.is_dir() {
                         let name = Path::new(&name)
                             .join(dir_entry.strip_prefix(dir_prefix).unwrap())
@@ -289,6 +317,10 @@ fn collect_tar_entries(entries: Vec<Entry>) -> Vec<TarEntry> {
                         });
                     }
                 }
+
+                if name_is_root {
+                    root_dir_source = Some(glob_entry);
+                }
             } else {
                 continue;
             }
@@ -303,7 +335,7 @@ fn collect_tar_entries(entries: Vec<Entry>) -> Vec<TarEntry> {
         }
     }
     tar.sort_by(|a, b| a.name.cmp(&b.name));
-    tar
+    (tar, root_dir_source)
 }
 
 fn sum_tar_len(entries: &[TarEntry]) -> u64 {
