@@ -379,6 +379,10 @@ impl super::SetupTask for ExtractTar {
         "zng-setup/ExtractTar".into()
     }
 
+    fn hint_install_elevates(args: &Self::InstallConfig) -> bool {
+        super::hint_path_requires_elevation(&args.target_dir).unwrap_or(false)
+    }
+
     async fn prepare_install(args: super::PrepareInstallArgs<Self>) -> Result<Self::PrepareInstall, SetupTaskError> {
         zng_task::wait(move || Self::prepare_install_blocking(args)).await
     }
@@ -394,6 +398,10 @@ impl super::SetupTask for ExtractTar {
             return Err(SetupTaskError::io(args.data.temp_dir, e));
         }
         Ok(())
+    }
+
+    fn hint_uninstall_elevates(args: &Self::Install) -> bool {
+        super::hint_path_requires_elevation(&args.target_dir).unwrap_or(false)
     }
 
     async fn validate_uninstall(args: super::ValidateUninstallArgs<Self>) -> Result<Self::Install, SetupTaskError> {

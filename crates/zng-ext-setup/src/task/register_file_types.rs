@@ -99,6 +99,10 @@ impl super::SetupTask for RegisterFileTypes {
         "zng-setup/RegisterFileTypes".into()
     }
 
+    fn hint_install_elevates(args: &Self::InstallConfig) -> bool {
+        args.all_users
+    }
+
     async fn prepare_install(args: super::PrepareInstallArgs<Self>) -> Result<Self::PrepareInstall, SetupTaskError> {
         let c = args.config;
 
@@ -186,6 +190,10 @@ impl super::SetupTask for RegisterFileTypes {
 
     async fn cancel_install(_: super::CancelInstallArgs<Self>) -> Result<(), SetupTaskError> {
         Ok(())
+    }
+
+    fn hint_uninstall_elevates(args: &Self::Install) -> bool {
+        args.all_users
     }
 
     async fn validate_uninstall(args: super::ValidateUninstallArgs<Self>) -> Result<Self::Install, SetupTaskError> {

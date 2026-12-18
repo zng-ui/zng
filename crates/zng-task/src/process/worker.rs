@@ -225,6 +225,7 @@ impl<I: IpcValue, O: IpcValue> Worker<I, O> {
 }
 
 // TODO(breaking) refactor into Worker builder and WorkerClient(or Child) instance
+// also make is shareable, use &self to run.
 
 /// Functions that start the worker process as administrator on Windows, or as root on Linux or macOS.
 ///

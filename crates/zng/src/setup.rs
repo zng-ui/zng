@@ -239,7 +239,8 @@ pub use zng_ext_setup::{
 /// See [`zng_ext_setup::task`] for the full API.
 pub mod task {
     pub use zng_ext_setup::task::{
-        CopyCurrentExe, CopyCurrentExeConfig, ExtractTar, ExtractTarConfig, SetupTask, SetupTaskError, TaskTypeId,
+        CopyCurrentExe, CopyCurrentExeConfig, ElevatedWorker, ExtractTar, ExtractTarConfig, RunElevatedArgs, SetupTask, SetupTaskError,
+        TaskTypeId, hint_path_requires_elevation,
     };
 
     #[cfg(windows)]

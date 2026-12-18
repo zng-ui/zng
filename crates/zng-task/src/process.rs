@@ -13,7 +13,7 @@ pub mod tap;
 pub use async_process::*;
 
 /// Gets if the current process is running with admin rights.
-/// 
+///
 /// This call almost always succeeds, it will only fail in unusual restricted environments, such as
 /// a sandbox that revokes rights to inspect own access tokens, or some overly broad anti-virus security hook.
 #[cfg(all(windows, ipc))]
