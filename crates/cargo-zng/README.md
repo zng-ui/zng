@@ -890,6 +890,8 @@ $ cargo zng res --tool sfx
      | compress = "zstd"
      | # file to include
      | file = "./data.tar"
+     | # optional remove file after sfx build
+     | # remove = true
      |
      | [sign]
      | # optional, code sign the sfx exe
@@ -1046,7 +1048,8 @@ $ cargo zng res --tool tar
 
   [[entry]] — Array of entries to pack.
   path — Path or glob pattern, relative to the workspace root. Required.
-  name — Optional name of the file on the TAR container. Optional.
+  name — Name of the file on the TAR container. Optional.
+  remove — Remove all matched files/dirs after successful compression. Optional.
 
   Each entry can be a file, directory or glob selection. Only file and directory
   entries are supported by this tool, other tar archive entries are not supported.
@@ -1063,6 +1066,14 @@ $ cargo zng res --tool tar
 
   All 'name' paths are relative to the TAR root, "/foo" is packed as "foo".
 
+  If 'remove' is true and compression succeeds all matched files and directories are removed,
+  files are removed first, then empty directories.
+
+  If the path is a glob the prefix part is not removed, example: "bin/*" will not remove "bin".
+
+  If the path is a dir, example "staging", and the name is just "/" the entries will pack the
+  same as path "staging/*" with name "/*", but the dir can be removed.
+
   [filter] — Optional lossless transform to apply to the TAR
   bcj — Branch/Call/Jump filter that optimizes compression of binary code files.
       Values: "x86", "arm", "arm64", "arm-thumb", "ppc", "sparc", "ia64", "riscv"
@@ -1074,10 +1085,12 @@ $ cargo zng res --tool tar
   level — Compression level, -131072..=22, 0 means no compression, default is 19.
 
   Compress the TAR, after [filter] is applied, using ZStandard. The "contentsize" field of zstd header
-  is correctly set, so this is fully compatible with 'sfx that uses this field to report response stream length.
+  is correctly set, so this is fully compatible with 'sfx that reports response stream length.
 
   [gzip] — Optional GZip compression
   level — Compression level, 0..=9, 0 means no compression, default is 8.
+
+  Compress the TAR, after [filter] is applies, using GZip deflate.
 ```
 
 #### `'warn`
