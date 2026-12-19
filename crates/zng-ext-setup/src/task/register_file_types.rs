@@ -11,6 +11,7 @@ pub enum RegisterFileTypes {}
 
 /// Config for [`RegisterFileTypes`].
 #[non_exhaustive]
+#[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
 pub struct RegisterFileTypesConfig {
     /// Register file associations for all users on the local machine.
     ///

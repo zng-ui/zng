@@ -14,6 +14,7 @@ pub enum RegisterUninstaller {}
 
 /// Config for [`RegisterUninstaller`].
 #[non_exhaustive]
+#[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
 pub struct RegisterUninstallerConfig {
     /// Register file associations for all users on the local machine.
     ///

@@ -86,6 +86,7 @@ impl SetupTask for CopyCurrentExe {
 
 /// Config for [`CopyCurrentExe`].
 #[non_exhaustive]
+#[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
 pub struct CopyCurrentExeConfig {
     /// Current exe is copied to this path.
     pub destination_exe: PathBuf,

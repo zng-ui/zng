@@ -4,6 +4,8 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+* Refactor `SETUP` API to support running steps in elevated worker.
+    - **Breaking** `SetupTask::InstallConfig` now also needs to be serializable.
 * Add `RegisterUninstallerConfig::all_users`.
 
 ## 0.26.4

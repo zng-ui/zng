@@ -417,6 +417,7 @@ const TEMP_STATE: &str = ".zng-setup-ExtractTar";
 
 /// Config for [`ExtractTar`]
 #[non_exhaustive]
+#[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ExtractTarConfig {
     /// estimated length of `tar`, used for progress reporting only. Pass `0` for indeterminate.
     pub tar_len: u64,

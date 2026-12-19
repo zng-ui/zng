@@ -74,11 +74,11 @@ impl fmt::Display for TaskTypeId {
 /// 3.a - If did not cancel, [`SetupTask::install`] is called, the user cannot cancel once this starts.
 /// 3.b - If did cancel, [`SetupTask::cancel_install`] is called.
 ///
-/// Note that steps 1 and 2 might not run on the same process. A case where this happens is a self-updater
+/// Note that steps 2 and 3 might not run on the same process. A case where this happens is a self-updater
 /// that starts preparing to install the update while it is still running.
 ///
-/// Note that if `hint_install_elevates` is `false` and a step ends up requesting elevation
-/// anyway the user is prompted mid install.
+/// Note that if `hint_install_elevates` is `false` and a step can fail with [`SetupTaskError::RetryElevated`]
+/// to request it anyway, in this case the user will be prompted mid install.
 ///
 /// # Uninstall Steps
 ///
@@ -101,19 +101,17 @@ impl fmt::Display for TaskTypeId {
 ///
 /// Before any setup task starts [`SetupTask::hint_install_elevates`] or [`SetupTask::hint_uninstall_elevates`] are called for all tasks,
 /// if any hints `true` and elevated worker process is spawned immediately, this causes a system prompt to show for the user. Setup operations
-/// proceed on the current process, tasks can request elevated steps using the [`ElevatedWorker`] available in all argument types.
+/// proceed on the current process, tasks that hinted elevation run elevated, if a step fail with [`SetupTaskError::RetryElevated`] it
+/// runs again elevated.
 ///
-/// The [`ElevatedWorker::run`] awaits for the worker process to run a [`SetupTask::run_elevated`], task implementers must break
-/// each step such that only the operations that require elevation run elevated, to minimize the critical security surface.
-///
-/// Note that if the current process already [`is_elevated`] the hint functions are not called, and [`SetupTask::run_elevated`] runs on
-/// the same process.
+/// Note that if the current process already [`is_elevated`] the hint functions are not called. A `is_elevated` flag is provided by
+/// eah step args type.
 ///
 /// [`SETUP.register_task_type`]: crate::SETUP::register_task_type
 /// [`is_elevated`]: zng_task::process::is_elevated
 pub trait SetupTask: Sized {
     /// Install config type.
-    type InstallConfig: Any + Send;
+    type InstallConfig: ConfigValue;
     /// Prepared install data type.
     type PrepareInstall: ConfigValue;
     /// Installed data type.
@@ -122,7 +120,7 @@ pub trait SetupTask: Sized {
     /// Unique ID for the task type.
     fn task_type_id() -> TaskTypeId;
 
-    /// Gets if `prepare_install` or `install` will likely fail with [`SetupTaskError::NotElevated`] for the given args.
+    /// Gets if `prepare_install` or `install` will likely fail with [`SetupTaskError::RetryElevated`] for the given args if not run elevated.
     ///
     /// This causes `SETUP` to spawn the elevated worker immediately, improving the user experience as the dialog shows
     /// as soon as they click install.
@@ -171,7 +169,7 @@ pub trait SetupTask: Sized {
     /// [`install`]: Self::install
     fn cancel_install(args: CancelInstallArgs<Self>) -> impl Future<Output = Result<(), SetupTaskError>> + Send + 'static;
 
-    /// Gets if `validate_uninstall` or `uninstall` will likely call [`run_elevated`] for the given args.
+    /// Gets if `validate_uninstall` or `uninstall` will likely fail with [`SetupTaskError::RetryElevated`] for the given args if not run elevated.
     ///
     /// This causes `SETUP` to spawn the elevated worker immediately, improving the user experience as the dialog shows
     /// as soon as they click uninstall.
@@ -209,37 +207,6 @@ pub trait SetupTask: Sized {
     /// errors can be aggregated on the [`SetupTaskError`].
     fn uninstall(args: UninstallArgs<Self>) -> impl Future<Output = Result<(), SetupTaskError>> + Send + 'static;
 }
-
-/// Arguments for [`SetupTask::run_elevated`].
-#[non_exhaustive]
-pub struct RunElevatedArgs {
-    /// Step name.
-    pub name: Txt,
-    /// Step args.
-    pub args: RawConfigValue,
-}
-impl RunElevatedArgs {
-    /// Gets the step args, if is the `name` requested.
-    pub fn step<I: ConfigValue>(&self, name: &str) -> Result<Option<I>, SetupTaskError> {
-        if self.name == name {
-            match self.args.clone().deserialize::<I>() {
-                Ok(a) => Ok(Some(a)),
-                Err(e) => Err(SetupTaskError::CorruptedTaskData(Arc::new(e))),
-            }
-        } else {
-            Ok(None)
-        }
-    }
-
-    /// Serialize result.
-    pub fn done<O: ConfigValue>(self, output: O) -> Result<RawConfigValue, SetupTaskError> {
-        match RawConfigValue::serialize(output) {
-            Ok(o) => Ok(o),
-            Err(e) => Err(SetupTaskError::other(e)),
-        }
-    }
-}
-
 
 /// Arguments for [`SetupTask::prepare_install`]
 #[non_exhaustive]
@@ -342,6 +309,8 @@ pub enum SetupTaskError {
     Other(Vec<Arc<dyn Error + Send + Sync>>),
     /// Request for [`SetupTask::run_elevated`] does not match any supported step.
     UnknownElevatedStep(Txt),
+    /// Task canceled because it needs to run with admin rights (or as root in Unix).
+    RetryElevated,
 }
 impl SetupTaskError {
     /// New `Io` error with a single entry.
@@ -389,6 +358,7 @@ impl PartialEq for SetupTaskError {
             (Self::UnknownType(a), Self::UnknownType(b)) => a == b,
             (Self::Io(a), Self::Io(b)) => a.len() == b.len() && a.iter().zip(b).all(|(a, b)| Arc::ptr_eq(&a.1, &b.1) && a.0 == b.0),
             (Self::Other(a), Self::Other(b)) => a.len() == b.len() && a.iter().zip(b).all(|(a, b)| Arc::ptr_eq(a, b)),
+            (Self::RetryElevated, Self::RetryElevated) => true,
             _ => false,
         }
     }
@@ -424,6 +394,7 @@ impl fmt::Display for SetupTaskError {
                 if e.is_empty() { write!(f, "unknown error") } else { Ok(()) }
             }
             Self::UnknownElevatedStep(name) => write!(f, "unknown elevated step {name:?}"),
+            Self::RetryElevated => write!(f, "retry elevated"),
         }
     }
 }
@@ -435,6 +406,7 @@ impl Error for SetupTaskError {
             Self::Io(e) => Some(&e.first()?.1),
             Self::Other(e) => Some(&**e.first()?),
             Self::UnknownElevatedStep(_) => None,
+            Self::RetryElevated => None,
         }
     }
 }

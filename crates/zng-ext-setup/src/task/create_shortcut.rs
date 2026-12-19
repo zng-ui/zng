@@ -196,6 +196,7 @@ impl super::SetupTask for CreateShortcut {
 
 /// Config for [`CreateShortcut`].
 #[non_exhaustive]
+#[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
 pub struct CreateShortcutConfig {
     /// Path to the shortcut, without extension.
     pub link_file: PathBuf,
