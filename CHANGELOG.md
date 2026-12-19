@@ -5,9 +5,6 @@ All notable changes to this project are documented in this file.
 ## Unreleased
 
 * Add `RegisterUninstallerConfig::all_users`.
-* Implement elevated task running in `SETUP` service.
-    - Added `SetupTask::run_elevated` and related API types.
-    - Refactored built-in task types to automatically run elevated when needed.
 * Implement data source cleanup for `cargo zng res --tool sfx`.
     - `[[data]]` now has an optional `remove` value.
 * Implement entry source cleanup for `cargo zng res --tool tar`.

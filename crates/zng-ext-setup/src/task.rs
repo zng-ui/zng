@@ -122,19 +122,7 @@ pub trait SetupTask: Sized {
     /// Unique ID for the task type.
     fn task_type_id() -> TaskTypeId;
 
-    /// Run a task step as administrator.
-    ///
-    /// When any of the install or uninstall steps need to run a task as administrator (or as root), the
-    /// request runs in an elevated worker managed by the `SETUP` service. The worker calls this function to fulfill the request.
-    ///
-    /// The [`ElevatedWorker::run`] method must be used to run steps implemented in this function. This function will run
-    /// on a minimal headless app without renderer, most app services are not available, implementers must isolate only the
-    /// operations that require elevation to run here.
-    fn run_elevated(args: RunElevatedArgs) -> impl Future<Output = Result<RawConfigValue, SetupTaskError>> + Send + 'static {
-        std::future::ready(Err(SetupTaskError::UnknownElevatedStep(args.name)))
-    }
-
-    /// Gets if `prepare_install` or `install` will likely call [`run_elevated`] for the given args.
+    /// Gets if `prepare_install` or `install` will likely fail with [`SetupTaskError::NotElevated`] for the given args.
     ///
     /// This causes `SETUP` to spawn the elevated worker immediately, improving the user experience as the dialog shows
     /// as soon as they click install.
@@ -252,40 +240,6 @@ impl RunElevatedArgs {
     }
 }
 
-/// Represents an elevated task runner that requests [`SetupTask::run_elevated`] runs in an elevated worker process.
-pub struct ElevatedWorker {
-    task_type_id: TaskTypeId,
-    is_elevated: bool,
-}
-impl ElevatedWorker {
-    pub(crate) fn new(task_type_id: TaskTypeId, is_elevated: bool) -> Self {
-        Self { task_type_id, is_elevated }
-    }
-
-    /// Run a [`SetupTask::run_elevated`].
-    pub async fn run<I: ConfigValue, O: ConfigValue>(&self, name: impl Into<Txt>, args: I) -> Result<O, SetupTaskError> {
-        if self.is_elevated {
-            todo!()
-        } else {
-            let args = match RawConfigValue::serialize(args) {
-                Ok(a) => a,
-                Err(e) => return Err(SetupTaskError::other(e)),
-            };
-            let output = crate::SETUP.run_elevated(self.task_type_id.clone(), name.into(), args).await?;
-            match output.deserialize() {
-                Ok(o) => Ok(o),
-                Err(e) => Err(SetupTaskError::CorruptedTaskData(Arc::new(e))),
-            }
-        }
-    }
-
-    /// If the current process is already elevated.
-    ///
-    /// When this is `true` requests run on the same process.
-    pub fn already_elevated(&self) -> bool {
-        self.is_elevated
-    }
-}
 
 /// Arguments for [`SetupTask::prepare_install`]
 #[non_exhaustive]
@@ -307,8 +261,8 @@ pub struct PrepareInstallArgs<T: SetupTask> {
     /// step is not expected to cleanup on cancel, just return immediately.
     pub cancel: Var<bool>,
 
-    /// Elevated task runner that requests [`SetupTask::run_elevated`] runs in an elevated worker process.
-    pub elevated_worker: ElevatedWorker,
+    /// Current process is running as admin/root.
+    pub is_elevated: bool,
 }
 
 /// Arguments for [`SetupTask::install`].
@@ -320,8 +274,8 @@ pub struct InstallArgs<T: SetupTask> {
     /// Progress indicator for the task cancellation. Starts as [`Progress::indeterminate`] by default.
     pub progress: Var<Progress>,
 
-    /// Elevated task runner that requests [`SetupTask::run_elevated`] runs in an elevated worker process.
-    pub elevated_worker: ElevatedWorker,
+    /// Current process is running as admin/root.
+    pub is_elevated: bool,
 }
 
 /// Arguments for [`SetupTask::cancel_install`].
@@ -335,8 +289,8 @@ pub struct CancelInstallArgs<T: SetupTask> {
     /// Progress indicator for the task cancellation. Starts as [`Progress::indeterminate`] by default.
     pub progress: Var<Progress>,
 
-    /// Elevated task runner that requests [`SetupTask::run_elevated`] runs in an elevated worker process.
-    pub elevated_worker: ElevatedWorker,
+    /// Current process is running as admin/root.
+    pub is_elevated: bool,
 }
 
 /// Arguments for [`SetupTask::validate_uninstall`].
@@ -352,8 +306,8 @@ pub struct ValidateUninstallArgs<T: SetupTask> {
     /// If possible check this flag often and return immediately on cancel.
     pub cancel: Var<bool>,
 
-    /// Elevated task runner that requests [`SetupTask::run_elevated`] runs in an elevated worker process.
-    pub elevated_worker: ElevatedWorker,
+    /// Current process is running as admin/root.
+    pub is_elevated: bool,
 }
 
 /// Arguments for [`SetupTask::uninstall`].
@@ -364,8 +318,8 @@ pub struct UninstallArgs<T: SetupTask> {
     /// Progress indicator for the task uninstall. Continues from [`ValidateUninstallArgs::progress`].
     pub progress: Var<Progress>,
 
-    /// Elevated task runner that requests [`SetupTask::run_elevated`] runs in an elevated worker process.
-    pub elevated_worker: ElevatedWorker,
+    /// Current process is running as admin/root.
+    pub is_elevated: bool,
 }
 
 /// Represents a [`SetupTask`] step error.
@@ -543,10 +497,7 @@ fn value_de<T: ConfigValue>(raw: RawConfigValue) -> Result<T, SetupTaskError> {
 pub(crate) struct SetupTaskType {
     pub task_type_id: fn() -> TaskTypeId,
 
-    pub run_elevated: fn(RunElevatedArgs) -> BoxFutResult<RawConfigValue, SetupTaskError>,
-
     pub hint_install_elevates: fn(&dyn Any) -> bool,
-
     pub prepare_install:
         fn(Box<dyn Any + Send>, Option<RawConfigValue>, Var<Progress>, Var<bool>, bool) -> BoxFutResult<RawConfigValue, SetupTaskError>,
     pub install: fn(RawConfigValue, Var<Progress>, bool) -> BoxFutResult<RawConfigValue, InstallTaskError<RawConfigValue>>,
@@ -561,7 +512,6 @@ impl SetupTaskType {
     pub fn new<T: SetupTask>() -> Self {
         Self {
             task_type_id: T::task_type_id,
-            run_elevated: Self::raw_run_elevated::<T>,
             hint_install_elevates: Self::raw_hint_install_elevates::<T>,
             prepare_install: Self::raw_prepare_install::<T>,
             install: Self::raw_install::<T>,
@@ -570,9 +520,6 @@ impl SetupTaskType {
             validate_uninstall: Self::raw_validate_uninstall::<T>,
             uninstall: Self::raw_uninstall::<T>,
         }
-    }
-    fn raw_run_elevated<T: SetupTask>(args: RunElevatedArgs) -> BoxFutResult<RawConfigValue, SetupTaskError> {
-        Box::pin(async move { T::run_elevated(args).await })
     }
     fn raw_hint_install_elevates<T: SetupTask>(args: &dyn Any) -> bool {
         T::hint_install_elevates(args.downcast_ref().unwrap())
@@ -593,7 +540,7 @@ impl SetupTaskType {
                 },
                 progress,
                 cancel,
-                elevated_worker: ElevatedWorker::new(T::task_type_id(), is_elevated),
+                is_elevated,
             };
             let r = T::prepare_install(args).await?;
             Ok(RawConfigValue::serialize(r).unwrap())
@@ -617,7 +564,7 @@ impl SetupTaskType {
                     }
                 },
                 progress,
-                elevated_worker: ElevatedWorker::new(T::task_type_id(), is_elevated),
+                is_elevated,
             };
             match T::install(args).await {
                 Ok(r) => Ok(RawConfigValue::serialize(r).unwrap()),
@@ -637,7 +584,7 @@ impl SetupTaskType {
             let args = CancelInstallArgs {
                 data: value_de(data)?,
                 progress,
-                elevated_worker: ElevatedWorker::new(T::task_type_id(), is_elevated),
+                is_elevated,
             };
             T::cancel_install(args).await
         })
@@ -659,7 +606,7 @@ impl SetupTaskType {
                 data: value_de(data)?,
                 progress,
                 cancel,
-                elevated_worker: ElevatedWorker::new(T::task_type_id(), is_elevated),
+                is_elevated,
             };
             let r = T::validate_uninstall(args).await?;
             Ok(RawConfigValue::serialize(r).unwrap())
@@ -670,7 +617,7 @@ impl SetupTaskType {
             let args = UninstallArgs {
                 data: value_de(data)?,
                 progress,
-                elevated_worker: ElevatedWorker::new(T::task_type_id(), is_elevated),
+                is_elevated,
             };
             T::uninstall(args).await
         })

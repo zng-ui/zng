@@ -4,15 +4,15 @@ use core::fmt;
 use std::{any::Any, collections::VecDeque, io::Write, pin::Pin, sync::Arc};
 
 use zng_app::{event::app_local, update::UPDATES};
-use zng_clone_move::{async_clmv, clmv};
+use zng_clone_move::clmv;
 use zng_ext_config::RawConfigValue;
-use zng_task::{Progress, SignalOnce, parking_lot::Mutex};
+use zng_task::{Progress, parking_lot::Mutex};
 use zng_txt::Txt;
 use zng_var::{IntoVar, ResponderVar, ResponseVar, Var, VarEq, VarValue, const_var, response_var, var};
 
 use crate::{
     exit_code,
-    task::{SetupTask, SetupTaskError, SetupTaskType, TaskTypeId, elevated_worker},
+    task::{SetupTask, SetupTaskError, SetupTaskType, TaskTypeId},
 };
 
 /// Setup service.
@@ -225,120 +225,15 @@ impl SETUP {
     pub fn default_su_path(&self, install_location: &std::path::Path) -> std::path::PathBuf {
         install_location.join("uninstall.bin")
     }
-
-    pub(crate) async fn run_elevated(
-        &self,
-        task_type_id: TaskTypeId,
-        name: Txt,
-        input: RawConfigValue,
-    ) -> Result<RawConfigValue, SetupTaskError> {
-        self.spawn_elevated_worker().await?;
-
-        // take worker
-        let mut w = loop {
-            let w = {
-                let mut s = SETUP_SV.write();
-                if let ElevatedWorkerInstance::Initing(s) = &s.elevated_worker {
-                    Err(s.clone())
-                } else {
-                    let sig = SignalOnce::new();
-                    if let ElevatedWorkerInstance::Inited(w) =
-                        std::mem::replace(&mut s.elevated_worker, ElevatedWorkerInstance::Initing(sig))
-                    {
-                        Ok(w)
-                    } else {
-                        unreachable!()
-                    }
-                }
-            };
-            match w {
-                Err(s) => s.await,
-                Ok(w) => break w,
-            }
-        };
-
-        let r = elevated_worker::app_run(w.as_mut().unwrap(), task_type_id, name, input).await;
-
-        let mut s = SETUP_SV.write();
-        if let ElevatedWorkerInstance::Initing(sig) = std::mem::replace(&mut s.elevated_worker, ElevatedWorkerInstance::Inited(w)) {
-            sig.set();
-        } else {
-            unreachable!()
-        }
-
-        r
-    }
-
-    async fn spawn_elevated_worker(&self) -> Result<(), SetupTaskError> {
-        let sig = {
-            let mut w = SETUP_SV.write();
-            match &w.elevated_worker {
-                ElevatedWorkerInstance::None => {
-                    let sig = zng_task::SignalOnce::new();
-                    w.elevated_worker = ElevatedWorkerInstance::Initing(sig.clone());
-                    zng_task::spawn(async_clmv!(sig, {
-                        let r = match elevated_worker::app_spawn().await {
-                            Ok(w) => Ok(w),
-                            Err(e) => Err(SetupTaskError::io(std::env::current_exe().unwrap_or_default(), e)),
-                        };
-                        SETUP_SV.write().elevated_worker = ElevatedWorkerInstance::Inited(r);
-                        sig.set();
-                    }));
-                    sig
-                }
-                ElevatedWorkerInstance::Initing(s) => s.clone(),
-                ElevatedWorkerInstance::Inited(r) => {
-                    return match r {
-                        Ok(_) => Ok(()),
-                        Err(e) => Err(e.clone()),
-                    };
-                }
-            }
-        };
-        sig.await;
-        let r = SETUP_SV.read();
-        match &r.elevated_worker {
-            ElevatedWorkerInstance::Inited(r) => match r {
-                Ok(_) => Ok(()),
-                Err(e) => Err(e.clone()),
-            },
-            _ => unreachable!(),
-        }
-    }
-
-    async fn shutdown_elevated_worker(&self) {
-        let w = std::mem::replace(&mut SETUP_SV.write().elevated_worker, ElevatedWorkerInstance::None);
-        match w {
-            ElevatedWorkerInstance::None => {}
-            ElevatedWorkerInstance::Initing(s) => {
-                s.await;
-                Box::pin(SETUP.shutdown_elevated_worker()).await;
-            }
-            ElevatedWorkerInstance::Inited(r) => {
-                if let Ok(w) = r
-                    && let Err(e) = w.shutdown().await
-                {
-                    tracing::error!("cannot shutdown elevated worker, {e}");
-                }
-            }
-        }
-    }
 }
 
 type SetupOp = Pin<Box<dyn Future<Output = ()> + Send>>;
-
-enum ElevatedWorkerInstance {
-    None,
-    Initing(zng_task::SignalOnce),
-    Inited(Result<elevated_worker::ElevatedWorker, SetupTaskError>),
-}
 
 pub(crate) struct Setup {
     task_types: Vec<SetupTaskType>,
     queue: Mutex<VecDeque<SetupOp>>, // Mutex for +Sync only
     status: Var<SetupStatus>,
     cancel: Var<bool>,
-    elevated_worker: ElevatedWorkerInstance,
 }
 app_local! {
     pub(crate) static SETUP_SV: Setup = Setup {
@@ -352,7 +247,6 @@ app_local! {
         queue: Mutex::default(),
         status: var(SetupStatus::Idle),
         cancel: var(false),
-        elevated_worker: ElevatedWorkerInstance::None,
     };
 }
 
@@ -948,14 +842,6 @@ async fn prepare_install(config: InstallConfig, update: Option<UninstallConfig>)
         Err(e) => return Err(SetupError::op_error(SetupTaskError::other(e), SetupErrorState::Canceled)),
     };
 
-    // spawn elevated early
-    if !is_elevated
-        && config.cfg.iter().any(|(t, c)| (t.hint_install_elevates)(&**c))
-        && let Err(e) = SETUP.spawn_elevated_worker().await
-    {
-        return Err(SetupError::op_error(e, SetupErrorState::Canceled));
-    }
-
     let mut prepared_cfg: Vec<RawConfigValue> = Vec::with_capacity(tasks_len);
     let mut error = None;
     for (i, (id, (task_ty, cfg))) in config.tasks.iter().zip(config.cfg).enumerate() {
@@ -1216,8 +1102,6 @@ async fn commit_install(config: PreparedInstallConfig) -> Result<UninstallConfig
     uninstall_cfg.reverse();
     let data = UninstallConfig { tasks, cfg: uninstall_cfg };
 
-    SETUP.shutdown_elevated_worker().await;
-
     if errors.is_empty() {
         // ensure general status updates to complete
         status.modify(clmv!(|a| {
@@ -1386,16 +1270,6 @@ async fn validate_uninstall(config: UninstallConfig) -> Result<UninstallConfig, 
         Ok(b) => b,
         Err(e) => return Err(SetupError::op_error(SetupTaskError::other(e), SetupErrorState::Canceled)),
     };
-
-    if !is_elevated
-        && task_types
-            .iter()
-            .zip(&cfg)
-            .any(|(r, c)| matches!(r, Ok(t) if (t.hint_uninstall_elevates)(c)))
-        && let Err(e) = SETUP.spawn_elevated_worker().await
-    {
-        return Err(SetupError::op_error(e, SetupErrorState::Canceled));
-    }
 
     let empty_cfg = RawConfigValue::serialize(()).unwrap();
 
