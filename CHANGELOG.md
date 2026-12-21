@@ -6,6 +6,8 @@ All notable changes to this project are documented in this file.
 
 * Refactor `SETUP` API to support running steps in elevated worker.
     - **Breaking** `SetupTask::InstallConfig` now also needs to be serializable.
+    - **Breaking** `ExtractTarConfig` now only supports TAR files and SFX entries.
+    - Can now send `SfxClient` over IPC channels.
 * Add `RegisterUninstallerConfig::all_users`.
 
 ## 0.26.4
