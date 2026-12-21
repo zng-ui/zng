@@ -11,7 +11,7 @@ use zng_txt::Txt;
 use zng_var::{IntoVar, ResponderVar, ResponseVar, Var, VarEq, VarValue, const_var, response_var, var};
 
 use crate::{
-    exit_code,
+    SfxClient, exit_code,
     task::{SetupTask, SetupTaskError, SetupTaskType, TaskTypeId},
 };
 
@@ -224,6 +224,11 @@ impl SETUP {
     /// This is `$install_location/uninstall.bin`.
     pub fn default_su_path(&self, install_location: &std::path::Path) -> std::path::PathBuf {
         install_location.join("uninstall.bin")
+    }
+
+    async fn spawn_elevated_worker(&self) -> Result<SfxClient, SetupTaskError> {
+        // !!: TODO, need to upgrade SfxClient first
+        Err(SetupTaskError::RetryElevated)
     }
 }
 
@@ -841,10 +846,20 @@ async fn prepare_install(config: InstallConfig, update: Option<UninstallConfig>)
         Ok(b) => b,
         Err(e) => return Err(SetupError::op_error(SetupTaskError::other(e), SetupErrorState::Canceled)),
     };
+    let hint_elevate: Vec<_> = config
+        .cfg
+        .iter()
+        .map(|(t, c)| !is_elevated && (t.hint_install_elevates)(c))
+        .collect();
+    if hint_elevate.contains(&true)
+        && let Err(e) = SETUP.spawn_elevated_worker().await
+    {
+        return Err(SetupError::op_error(e, SetupErrorState::Canceled));
+    }
 
     let mut prepared_cfg: Vec<RawConfigValue> = Vec::with_capacity(tasks_len);
     let mut error = None;
-    for (i, (id, (task_ty, cfg))) in config.tasks.iter().zip(config.cfg).enumerate() {
+    for (i, (id, (task_ty, cfg), mut _hint)) in itertools::izip!(&config.tasks, config.cfg, hint_elevate).enumerate() {
         let task_progress = var(Progress::indeterminate());
         // notify new task started
         let task_progress_s = task_progress.read_only();
@@ -1180,11 +1195,29 @@ async fn uninstall(config: UninstallConfig) -> Result<(), SetupError> {
         return Err(e);
     }
 
+    let task_types = {
+        let sv = SETUP_SV.read();
+        let r: Result<Vec<_>, _> = config.tasks.iter().map(|(id, _)| sv.task_type(id)).collect();
+        match r {
+            Ok(t) => t,
+            Err(e) => return Err(SetupError::op_error(e, SetupErrorState::Canceled)),
+        }
+    };
+
     let is_elevated = zng_task::process::is_elevated().unwrap_or(false);
+    let hint_elevate: Vec<_> = task_types
+        .iter()
+        .zip(&config.cfg)
+        .map(|(t, c)| !is_elevated && (t.hint_uninstall_elevates)(c))
+        .collect();
+    if hint_elevate.contains(&true)
+        && let Err(e) = SETUP.spawn_elevated_worker().await
+    {
+        return Err(SetupError::op_error(e, SetupErrorState::Canceled));
+    }
 
     let mut errors = vec![];
-
-    for (i, (id, cfg)) in config.tasks.into_iter().zip(config.cfg).enumerate() {
+    for (i, (id, cfg, task_ty, mut _hint)) in itertools::izip!(config.tasks, config.cfg, task_types, hint_elevate).enumerate() {
         let task_progress = var(Progress::indeterminate());
         // notify new task started
         let task_progress_s = task_progress.read_only();
@@ -1208,13 +1241,7 @@ async fn uninstall(config: UninstallConfig) -> Result<(), SetupError> {
         }));
 
         // run task
-        let task_ty = SETUP_SV.read().task_type(&id.0);
-        let error = match task_ty {
-            Ok(task_ty) => (task_ty.uninstall)(cfg, task_progress.clone(), is_elevated).await.err(),
-            Err(e) => Some(e),
-        };
-
-        if let Some(e) = error {
+        if let Err(e) = (task_ty.uninstall)(cfg, task_progress.clone(), is_elevated).await {
             let e = ((i, id.0.clone(), id.1.clone()), e);
             // notify error
             status.modify(clmv!(e, |a| {

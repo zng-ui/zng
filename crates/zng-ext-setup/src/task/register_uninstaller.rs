@@ -324,10 +324,11 @@ fn unregister(app_id: &str, all_users: bool) -> Result<(), SetupTaskError> {
     const ERROR_FILE_NOT_FOUND: i32 = 2;
     let key = format!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{app_id}");
     if let Err(e) = if all_users {
-            windows_registry::LOCAL_MACHINE
-        } else {
-            windows_registry::CURRENT_USER
-        }.remove_tree(&key)
+        windows_registry::LOCAL_MACHINE
+    } else {
+        windows_registry::CURRENT_USER
+    }
+    .remove_tree(&key)
         && e.code().0 != ERROR_FILE_NOT_FOUND
     {
         return Err(SetupTaskError::other(e));

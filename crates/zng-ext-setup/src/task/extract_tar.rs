@@ -1,5 +1,9 @@
 use std::{
-    collections::HashSet, fmt, fs, io, path::{Path, PathBuf}, pin::Pin, sync::Arc,
+    collections::HashSet,
+    fmt, fs, io,
+    path::{Path, PathBuf},
+    pin::Pin,
+    sync::Arc,
 };
 
 use zng_task::Progress;
@@ -7,7 +11,10 @@ use zng_txt::{ToTxt as _, Txt, formatx};
 use zng_unit::ByteUnits as _;
 use zng_var::{expr_var, var};
 
-use crate::{SfxClient, task::{InstallTaskError, SetupTaskError}};
+use crate::{
+    SfxClient,
+    task::{InstallTaskError, SetupTaskError},
+};
 
 /// Setup task that extracts TAR container to a new or existing directory
 /// on install and removes these files on uninstall.
@@ -419,7 +426,7 @@ const TEMP_STATE: &str = ".zng-setup-ExtractTar";
 #[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum TarSource {
     /// Extract from a .tar file.
-    /// 
+    ///
     /// Does not support compressed files, just .tar.
     File(PathBuf),
     /// Extract from a SFX server.
@@ -428,12 +435,12 @@ pub enum TarSource {
         client: SfxClient,
         /// Entry name.
         name: Txt,
-    }
+    },
 }
 impl TarSource {
     /// Open the TAR stream.
-    /// 
-    /// Returns the estimated total length and stream. The estimated length is only useful for progress reporting, 
+    ///
+    /// Returns the estimated total length and stream. The estimated length is only useful for progress reporting,
     // it may not be accurate, or 0 meaning indeterminate.
     pub fn open_blocking(&self) -> Result<(u64, Box<dyn std::io::Read>), SetupTaskError> {
         match self {
@@ -441,18 +448,18 @@ impl TarSource {
                 let file = std::fs::File::open(p).map_err(|e| SetupTaskError::io(p.clone(), e))?;
                 let len = file.metadata().map(|m| m.len()).unwrap_or(0);
                 Ok((len, Box::new(file)))
-            },
+            }
             TarSource::Sfx { client, name } => {
                 let stream = client.read_blocking(name).map_err(SetupTaskError::other)?;
                 let len = client.info(name).unwrap().exact_len.unwrap_or(0);
                 Ok((len, Box::new(stream)))
-            },
+            }
         }
     }
 
     /// Open the TAR stream.
-    /// 
-    /// Returns the estimated total length and stream. The estimated length is only useful for progress reporting, 
+    ///
+    /// Returns the estimated total length and stream. The estimated length is only useful for progress reporting,
     // it may not be accurate, or 0 meaning indeterminate.
     pub async fn open(&self) -> Result<(u64, Pin<Box<dyn zng_task::io::AsyncRead>>), SetupTaskError> {
         match self {
@@ -460,12 +467,12 @@ impl TarSource {
                 let file = zng_task::fs::File::open(p).await.map_err(|e| SetupTaskError::io(p.clone(), e))?;
                 let len = file.metadata().await.map(|m| m.len()).unwrap_or(0);
                 Ok((len, Box::pin(file)))
-            },
+            }
             TarSource::Sfx { client, name } => {
                 let stream = client.read(name).await.map_err(SetupTaskError::other)?;
                 let len = client.info(name).unwrap().exact_len.unwrap_or(0);
                 Ok((len, Box::pin(stream)))
-            },
+            }
         }
     }
 }
@@ -484,7 +491,7 @@ pub struct ExtractTarConfig {
 }
 impl ExtractTarConfig {
     /// New config from a .tar file.
-    /// 
+    ///
     /// Does not support compressed files.
     pub fn from_file(file: PathBuf, target_dir: PathBuf) -> Self {
         Self {
