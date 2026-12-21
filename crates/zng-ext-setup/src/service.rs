@@ -11,7 +11,7 @@ use zng_txt::Txt;
 use zng_var::{IntoVar, ResponderVar, ResponseVar, Var, VarEq, VarValue, const_var, response_var, var};
 
 use crate::{
-    SfxClient, exit_code,
+    exit_code,
     task::{SetupTask, SetupTaskError, SetupTaskType, TaskTypeId},
 };
 
@@ -226,8 +226,8 @@ impl SETUP {
         install_location.join("uninstall.bin")
     }
 
-    async fn spawn_elevated_worker(&self) -> Result<SfxClient, SetupTaskError> {
-        // !!: TODO, need to upgrade SfxClient first
+    async fn spawn_elevated_worker(&self) -> Result<(), SetupTaskError> {
+        // !!: TODO, need to upgrade Worker<I, O> first
         Err(SetupTaskError::RetryElevated)
     }
 }

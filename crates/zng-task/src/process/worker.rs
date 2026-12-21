@@ -1125,7 +1125,7 @@ mod unix_impl {
 mod linux_impl {
     use std::{path::PathBuf, process::Stdio};
 
-    pub use super::unix_impl::*;
+    pub(crate) use super::unix_impl::*;
 
     /// Special exit codes
     ///
@@ -1151,7 +1151,7 @@ mod macos_impl {
         process::Stdio,
     };
 
-    pub use super::unix_impl::*;
+    pub(crate) use super::unix_impl::*;
 
     pub(crate) fn lock_write_init_vars(bin_path: &Path, env: &[(&str, &str)]) -> io::Result<(InitVarsGuard, PathBuf, PathBuf)> {
         let (guard, init_path) = super::unix_impl::lock_write_init_vars(bin_path, env)?;
