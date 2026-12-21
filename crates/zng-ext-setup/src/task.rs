@@ -124,8 +124,6 @@ pub trait SetupTask: Sized {
     ///
     /// This causes `SETUP` to spawn the elevated worker immediately, improving the user experience as the dialog shows
     /// as soon as they click install.
-    ///
-    /// [`run_elevated`]: Self::run_elevated
     fn hint_install_elevates(args: &Self::InstallConfig) -> bool {
         let _ = args;
         false
@@ -173,8 +171,6 @@ pub trait SetupTask: Sized {
     ///
     /// This causes `SETUP` to spawn the elevated worker immediately, improving the user experience as the dialog shows
     /// as soon as they click uninstall.
-    ///
-    /// [`run_elevated`]: Self::run_elevated
     fn hint_uninstall_elevates(args: &Self::Install) -> bool {
         let _ = args;
         false

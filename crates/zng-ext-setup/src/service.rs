@@ -207,7 +207,7 @@ impl SETUP {
     /// # }}
     /// ```
     ///
-    /// This is required because [`SetupTask::elevated_step`] runs on a worker process headless app,
+    /// This is required because elevated requests runs on a worker process headless app,
     /// so the task must be registered for all apps.
     pub fn register_task_type<T: SetupTask>(&self) {
         self.register_task_type_impl(SetupTaskType::new::<T>());
