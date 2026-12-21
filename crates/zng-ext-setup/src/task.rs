@@ -303,8 +303,6 @@ pub enum SetupTaskError {
     Io(Vec<(PathBuf, Arc<std::io::Error>)>),
     /// Other errors.
     Other(Vec<Arc<dyn Error + Send + Sync>>),
-    /// Request for [`SetupTask::run_elevated`] does not match any supported step.
-    UnknownElevatedStep(Txt),
     /// Task canceled because it needs to run with admin rights (or as root in Unix).
     RetryElevated,
 }
@@ -389,7 +387,6 @@ impl fmt::Display for SetupTaskError {
                 }
                 if e.is_empty() { write!(f, "unknown error") } else { Ok(()) }
             }
-            Self::UnknownElevatedStep(name) => write!(f, "unknown elevated step {name:?}"),
             Self::RetryElevated => write!(f, "retry elevated"),
         }
     }
@@ -401,7 +398,6 @@ impl Error for SetupTaskError {
             Self::UnknownType(_) => None,
             Self::Io(e) => Some(&e.first()?.1),
             Self::Other(e) => Some(&**e.first()?),
-            Self::UnknownElevatedStep(_) => None,
             Self::RetryElevated => None,
         }
     }
