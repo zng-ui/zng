@@ -55,8 +55,8 @@
 //!     pub struct Response { pub data: String }
 //!
 //!     // called in app-process
-//!     pub async fn start() -> worker::Worker<Request, Response> {
-//!         worker::Worker::start(NAME).await.expect("cannot spawn 'task1'")
+//!     pub async fn start() -> worker::WorkerClient<Request, Response> {
+//!         worker::Worker::new().spawn(NAME).await.expect("cannot spawn 'task1'")
 //!     }
 //! }
 //!
@@ -87,6 +87,7 @@
 
 use std::{fmt, marker::PhantomData, path::PathBuf, pin::Pin, process::Stdio, sync::Arc};
 
+use futures_lite::io;
 use parking_lot::Mutex;
 use zng_clone_move::{async_clmv, clmv};
 use zng_txt::Txt;
@@ -111,8 +112,133 @@ const WORKER_TIMEOUT: &str = "ZNG_TASK_WORKER_TIMEOUT";
 /// validated during run-time, causing a panic if the versions don't match.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Represents a worker process builder.
+#[derive(Clone)]
+pub struct Worker {
+    program: PathBuf,
+    envs: Vec<(Txt, Txt)>,
+    args: Vec<Txt>,
+    elevate: bool,
+    elevate_prompt: Txt,
+}
+impl Default for Worker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+impl Worker {
+    /// New worker build with default configurations.
+    pub fn new() -> Self {
+        Self {
+            program: std::env::current_exe().unwrap_or_default(),
+            envs: vec![],
+            args: vec![],
+            elevate: false,
+            elevate_prompt: Txt::default(),
+        }
+    }
+
+    /// Use a custom executable path to run the worker.
+    ///
+    /// The custom `exe` must be compiled with the same exact `zng-task` dependency.
+    /// By default workers use the [`current_exe`].
+    ///
+    /// [`current_exe`]: std::env::current_exe
+    pub fn program(mut self, exe: impl Into<PathBuf>) -> Self {
+        self.program = exe.into();
+        self
+    }
+
+    /// Add custom command line `arg` to pass the worker process.
+    pub fn arg(mut self, arg: impl Into<Txt>) -> Self {
+        self.args.push(arg.into());
+        self
+    }
+
+    /// Add multiple custom command line `args` to pass the worker process.
+    pub fn args<S: Into<Txt>>(mut self, args: impl IntoIterator<Item = S>) -> Self {
+        for arg in args {
+            self.args.push(arg.into());
+        }
+        self
+    }
+
+    /// Insert or override an environment variable to set on the worker process.
+    pub fn env(mut self, key: impl Into<Txt>, value: impl Into<Txt>) -> Self {
+        self.envs.push((key.into(), value.into()));
+        self
+    }
+
+    /// Insert or override multiple environment variables to set on the worker process.
+    pub fn envs<K: Into<Txt>, V: Into<Txt>>(mut self, env_vars: impl IntoIterator<Item = (K, V)>) -> Self {
+        for (key, value) in env_vars {
+            self.envs.push((key.into(), value.into()));
+        }
+        self
+    }
+
+    /// Run the worker elevated, with admin rights on Windows or as root on Unix.
+    ///
+    /// Note that when the app-process is already running elevated this is ignored.
+    ///
+    /// ## Limitations
+    ///
+    /// The input type must not contains IPC resources (channels, `IpcBytes`), transferring these objects
+    /// requires cloning system handles into the worker-process from the app-process, that will fail with access denied.
+    /// The output type could in principle contain IPC resources, but currently this panics on Windows, this might be solved upstream in the
+    /// `ipc-channel` crate (last reviewed v0.23.2).
+    ///
+    /// You can use named channels as a workaround, create a channel in any side and send only the name, connect on the other side,
+    /// named channels work reliably across the privilege boundary. A workaround for `IpcBytes` is sending a cloned `Vec<u8>`, or if the payload is too
+    /// big, saving to a temporary file and sending only the file path, if your security constrains allow it. Note that on macOS named channels
+    /// must be created on the worker-process (the root process).
+    ///
+    /// On Unix (Linux and macOS) a `/tmp` directory is used to pass the worker input/output channel names, this can fail if the root instance runs
+    /// in an isolated mount namespace, such as a PrivateTmp service or a container, this is unlikely to affect normal desktop or CLI apps, but if you
+    /// are targeting such an environment a workaround would be to use the normal `start_other` instead, with a proxy executable that negotiations the
+    /// elevation of the worker instance.
+    pub fn elevate(mut self) -> Self {
+        self.elevate = true;
+        self
+    }
+
+    /// Custom `message` to show on the system elevate request dialog.
+    ///
+    /// ## Support
+    ///
+    /// Currently only macOS shows the custom message.
+    ///
+    /// Windows uses the icon and name metadata embedded on the executable.
+    ///
+    /// Linux uses the installed metadata in `/usr/share/polkit-1/actions/app.policy` if present or just the executable file name.
+    pub fn elevate_prompt(mut self, message: impl Into<Txt>) -> Self {
+        self.elevate_prompt = message.into();
+        self
+    }
+
+    /// Spawn a worker process using the worker configuration and `worker_name`.
+    ///
+    /// Note that the worker process must call [`run_worker`] at startup, with the same `worker_name`.
+    /// You can use [`zng_env::on_process_start!`] to inject startup code that runs as worker.
+    pub async fn spawn<I: IpcValue, O: IpcValue>(&self, worker_name: impl Into<Txt>) -> io::Result<WorkerClient<I, O>> {
+        WorkerClient::start_impl(self, worker_name.into()).await
+    }
+
+    /// Spawn a worker process, run a single task and shutdown.
+    pub async fn run<I: IpcValue, O: IpcValue>(&self, worker_name: impl Into<Txt>, input: I) -> io::Result<O> {
+        let mut w = self.spawn(worker_name).await?;
+        let output = w.run(input).await;
+        if let Err(e) = w.shutdown().await {
+            tracing::error!("one-shot worker shutdown failed, {e}");
+        }
+        Ok(output?)
+    }
+}
+
 /// Represents a running worker process.
-pub struct Worker<I: IpcValue, O: IpcValue> {
+///
+/// Use [`Worker`] build build and spawn a process.
+pub struct WorkerClient<I: IpcValue, O: IpcValue> {
     running: Option<(std::thread::JoinHandle<()>, WorkerProcess)>,
 
     sender: IpcSender<Request<I>>,
@@ -199,131 +325,11 @@ impl WorkerProcess {
     }
 }
 
-impl<I: IpcValue, O: IpcValue> Worker<I, O> {
-    /// Start a worker process implemented in the current executable.
-    ///
-    /// Note that the current process must call [`run_worker`] at startup to actually work.
-    /// You can use [`zng_env::on_process_start!`] to inject startup code.
-    pub async fn start(worker_name: impl Into<Txt>) -> std::io::Result<Self> {
-        Self::start_impl(worker_name.into(), std::env::current_exe()?, &[], &[], false, "").await
-    }
+impl<I: IpcValue, O: IpcValue> WorkerClient<I, O> {
+    async fn start_impl(p: &Worker, worker_name: Txt) -> std::io::Result<Self> {
+        let exe = dunce::canonicalize(&p.program)?;
 
-    /// Start a worker process implemented in the current executable with custom env vars and args.
-    pub async fn start_with(worker_name: impl Into<Txt>, env_vars: &[(&str, &str)], args: &[&str]) -> std::io::Result<Self> {
-        Self::start_impl(worker_name.into(), std::env::current_exe()?, env_vars, args, false, "").await
-    }
-
-    /// Start a worker process implemented in another executable with custom env vars and args.
-    pub async fn start_other(
-        worker_name: impl Into<Txt>,
-        worker_exe: impl Into<PathBuf>,
-        env_vars: &[(&str, &str)],
-        args: &[&str],
-    ) -> std::io::Result<Self> {
-        Self::start_impl(worker_name.into(), worker_exe.into(), env_vars, args, false, "").await
-    }
-}
-
-// TODO(breaking) refactor into Worker builder and WorkerClient(or Child) instance
-// also make is shareable, use &self to run.
-
-/// Functions that start the worker process as administrator on Windows, or as root on Linux or macOS.
-///
-/// Note that when the app-process is already running elevated theses functions simply redirect to the normal `start`, `start_with` and
-/// `start_other`.
-///
-/// ## Limitations
-///
-/// The input type `I` must not contains IPC resources (channels, `IpcBytes`), transferring these objects
-/// requires cloning system handles into the worker-process from the app-process, that will fail with access denied.
-/// The output type `O` could in principle contain IPC resources, but currently this panics on Windows, this might be solved upstream in the
-/// `ipc-channel` crate (last reviewed v0.23.2).
-///
-/// You can use named channels as a workaround, create a channel in any side and send only the name, connect on the other side,
-/// named channels work reliably across the privilege boundary. A workaround for `IpcBytes` is sending a cloned `Vec<u8>`, or if the payload is too
-/// big, saving to a temporary file and sending only the file path, if your security constrains allow it. Note that on macOS named channels
-/// must be created on the worker-process (the root process).
-///
-/// On Unix (Linux and macOS) a `/tmp` directory is used to pass the worker input/output channel names, this can fail if the root instance runs
-/// in an isolated mount namespace, such as a PrivateTmp service or a container, this is unlikely to affect normal desktop or CLI apps, but if you
-/// are targeting such an environment a workaround would be to use the normal `start_other` instead, with a proxy executable that negotiations the
-/// elevation of the worker instance.
-#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-impl<I: IpcValue, O: IpcValue> Worker<I, O> {
-    /// Start a worker process with administrator/root rights.
-    ///
-    /// Apart from requesting admin rights this worker will behave like [`start`].
-    ///
-    /// [`start`]: Self::start
-    pub async fn start_elevated(worker_name: impl Into<Txt>) -> std::io::Result<Self> {
-        Self::start_impl(worker_name.into(), std::env::current_exe()?, &[], &[], true, "").await
-    }
-
-    /// Start a worker process with administrator/root rights, custom env vars and args.
-    ///
-    /// Note that only `env_vars` are set on the elevated worker process, the system does not copy variables set on the current process
-    /// to the worker process, unless the current process is already running as administrator. The `env_vars` are set on the worker process
-    /// after the initial worker channels are connected.
-    ///
-    /// Apart from env vars restrictions and requesting admin rights this worker will behave like [`start_with`].
-    ///
-    /// [`start_with`]: Self::start_with
-    pub async fn start_with_elevated(worker_name: impl Into<Txt>, env_vars: &[(&str, &str)], args: &[&str]) -> std::io::Result<Self> {
-        Self::start_impl(worker_name.into(), std::env::current_exe()?, env_vars, args, true, "").await
-    }
-
-    /// Start a custom worker process with administrator/root rights.
-    ///
-    /// The same `env_vars` restrictions documented in `start_with_elevated` apply here.
-    pub async fn start_other_elevated(
-        worker_name: impl Into<Txt>,
-        worker_exe: impl Into<PathBuf>,
-        env_vars: &[(&str, &str)],
-        args: &[&str],
-    ) -> std::io::Result<Self> {
-        Self::start_impl(worker_name.into(), worker_exe.into(), env_vars, args, true, "").await
-    }
-
-    /// Start a worker process with root rights, custom env vars and args, and a custom prompt message.
-    ///
-    /// This is like [`start_with_elevated`] but shows the `custom_prompt` on the macOS security screen.
-    ///
-    /// [`start_with_elevated`]: Self::start_with_elevated
-    pub async fn start_with_elevated_prompt(
-        worker_name: impl Into<Txt>,
-        env_vars: &[(&str, &str)],
-        args: &[&str],
-        custom_prompt: &str,
-    ) -> std::io::Result<Self> {
-        Self::start_impl(worker_name.into(), std::env::current_exe()?, env_vars, args, true, custom_prompt).await
-    }
-
-    /// Start a custom worker process with root rights and a custom prompt message.
-    ///
-    /// This is like [`start_other_elevated`] but shows the `custom_prompt` on the macOS security screen.
-    ///
-    /// [`start_other_elevated`]: Self::start_other_elevated
-    pub async fn start_other_elevated_prompt(
-        worker_name: impl Into<Txt>,
-        worker_exe: impl Into<PathBuf>,
-        env_vars: &[(&str, &str)],
-        args: &[&str],
-        custom_prompt: &str,
-    ) -> std::io::Result<Self> {
-        Self::start_impl(worker_name.into(), worker_exe.into(), env_vars, args, true, custom_prompt).await
-    }
-}
-impl<I: IpcValue, O: IpcValue> Worker<I, O> {
-    async fn start_impl(
-        worker_name: Txt,
-        exe: PathBuf,
-        env_vars: &[(&str, &str)],
-        args: &[&str],
-        elevate: bool,
-        custom_elevate_prompt: &str,
-    ) -> std::io::Result<Self> {
-        let exe = dunce::canonicalize(exe)?;
-
+        let elevate = p.elevate;
         let elevate = cfg_select! {
             windows => elevate && super::is_elevated().ok() != Some(true),
             target_os = "linux" => elevate && super::is_elevated().ok() != Some(true),
@@ -332,7 +338,7 @@ impl<I: IpcValue, O: IpcValue> Worker<I, O> {
         };
 
         #[cfg(not(target_os = "macos"))]
-        let _ = custom_elevate_prompt;
+        let _ = &p.elevate_prompt;
 
         // use two named channels instead of a single temporary one that sends channels
         // because elevated workers can only connect with named channels
@@ -390,10 +396,9 @@ impl<I: IpcValue, O: IpcValue> Worker<I, O> {
             #[cfg(windows)]
             {
                 let init_file = windows_impl::write_init_vars(worker_env_vars)?;
-                let handle = windows_impl::spawn_elevated_worker(exe, args).await?;
+                let handle = windows_impl::spawn_elevated_worker(exe, &p.args).await?;
                 windows_impl::commit_init_vars(init_file, handle)?;
-                let env_vars = env_vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
-                (WorkerProcess::WindowsElevated { handle }, env_vars)
+                (WorkerProcess::WindowsElevated { handle }, p.envs.clone())
             }
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             {
@@ -403,9 +408,9 @@ impl<I: IpcValue, O: IpcValue> Worker<I, O> {
                 let (_lock, init_path, channels_path) = macos_impl::lock_write_init_vars(&exe, worker_env_vars)?;
 
                 #[cfg(target_os = "linux")]
-                let mut elevator = linux_impl::worker_elevator(exe, args);
+                let mut elevator = linux_impl::worker_elevator(exe, &p.args);
                 #[cfg(target_os = "macos")]
-                let mut elevator = macos_impl::worker_elevator(exe, args, custom_elevate_prompt);
+                let mut elevator = macos_impl::worker_elevator(exe, &p.args, &p.elevate_prompt);
 
                 let mut elevator = blocking::unblock(move || elevator.spawn()).await?;
                 let stderr_tap = StderrTap::new_blocking(elevator.stderr.take().unwrap());
@@ -461,23 +466,27 @@ impl<I: IpcValue, O: IpcValue> Worker<I, O> {
                     });
                 }
 
-                let env_vars = env_vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
                 (
                     WorkerProcess::UnixElevated {
                         worker: elevator,
                         stderr_tap,
                     },
-                    env_vars,
+                    p.envs.clone(),
                 )
             }
             #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
             unreachable!();
         } else {
             let mut worker = std::process::Command::new(exe);
-            for (key, value) in env_vars.iter().chain(worker_env_vars) {
+            for (key, value) in p
+                .envs
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .chain(worker_env_vars.iter().copied())
+            {
                 worker.env(key, value);
             }
-            for arg in args {
+            for arg in p.args.iter() {
                 worker.arg(arg);
             }
 
@@ -672,6 +681,9 @@ impl<I: IpcValue, O: IpcValue> Worker<I, O> {
     }
 
     /// Run a task in a free worker process thread.
+    ///
+    /// Note that you only need exclusive access to the client to register the request, the returned future is `'static`, you
+    /// can run multiple tasks in parallel on the worker process.
     pub fn run(&mut self, input: I) -> impl Future<Output = Result<O, RunError>> + Send + 'static {
         self.run_request(input)
     }
@@ -714,10 +726,10 @@ impl<I: IpcValue, O: IpcValue> Worker<I, O> {
         })
     }
 
-    /// Reference the crash error.
+    /// Clone the crash error.
     ///
     /// The worker cannot be used if this is set, run requests will immediately disconnect.
-    pub fn crash_error(&mut self) -> Option<&WorkerCrashError> {
+    pub fn crash_error(&mut self) -> Option<WorkerCrashError> {
         if let Some((t, _)) = &self.running
             && t.is_finished()
         {
@@ -757,10 +769,10 @@ impl<I: IpcValue, O: IpcValue> Worker<I, O> {
             });
         }
 
-        self.crash.as_ref()
+        self.crash.clone()
     }
 }
-impl<I: IpcValue, O: IpcValue> Drop for Worker<I, O> {
+impl<I: IpcValue, O: IpcValue> Drop for WorkerClient<I, O> {
     fn drop(&mut self) {
         if let Some((receiver, mut process)) = self.running.take() {
             if !receiver.is_finished() {
@@ -914,7 +926,7 @@ pub struct RequestArgs<I: IpcValue> {
 pub enum RunError {
     /// Lost connection with the worker process.
     ///
-    /// See [`Worker::crash_error`] for the error.
+    /// See [`WorkerClient::crash_error`] for the error.
     Disconnected,
     /// Other error.
     Other(Arc<dyn std::error::Error + Send + Sync>),
@@ -928,6 +940,14 @@ impl fmt::Display for RunError {
     }
 }
 impl std::error::Error for RunError {}
+impl From<RunError> for io::Error {
+    fn from(e: RunError) -> Self {
+        match e {
+            RunError::Disconnected => io::Error::new(io::ErrorKind::ConnectionAborted, "worker process disconnected"),
+            RunError::Other(e) => io::Error::other(Box::<dyn std::error::Error + Send + Sync>::from(e)),
+        }
+    }
+}
 
 /// Info about a worker process crash.
 #[derive(Debug, Clone)]
@@ -981,7 +1001,7 @@ impl std::error::Error for WorkerCrashError {}
 enum Request<I> {
     Run(RequestId, I),
     // this is always send to test the channel
-    SetElevatedEnv(Vec<(String, String)>),
+    SetElevatedEnv(Vec<(Txt, Txt)>),
     Shutdown,
 }
 
@@ -1126,12 +1146,13 @@ mod linux_impl {
     use std::{path::PathBuf, process::Stdio};
 
     pub(crate) use super::unix_impl::*;
+    use zng_txt::Txt;
 
     /// Special exit codes
     ///
     /// - 126 user cancelled
     /// - 127  no pkexec or auth fails
-    pub fn worker_elevator(bin_path: PathBuf, args: &[&str]) -> std::process::Command {
+    pub fn worker_elevator(bin_path: PathBuf, args: &[Txt]) -> std::process::Command {
         let mut cmd = std::process::Command::new("pkexec");
         cmd.arg(bin_path)
             .args(args)
@@ -1150,6 +1171,7 @@ mod macos_impl {
         path::{Path, PathBuf},
         process::Stdio,
     };
+    use zng_txt::Txt;
 
     pub(crate) use super::unix_impl::*;
 
@@ -1171,7 +1193,7 @@ mod macos_impl {
     /// Special exit code:
     ///
     /// - 1 and stderr contains "User canceled. (-128)" when user cancels
-    pub fn worker_elevator(bin_path: PathBuf, args: &[&str], custom_prompt: &str) -> std::process::Command {
+    pub fn worker_elevator(bin_path: PathBuf, args: &[Txt], custom_prompt: &str) -> std::process::Command {
         // osascript executes an AppleScript string. Because `do shell script` runs via `/bin/sh`,
         // we must shell-escape the binary path and arguments, then escape quotes/backslashes for AppleScript.
         let mut shell_cmd = shell_escape(bin_path.to_str().unwrap_or_default());
@@ -1225,10 +1247,11 @@ mod windows_impl {
     };
     use windows::core::{PCWSTR, Result as WinResult};
     use windows_core::Error;
+    use zng_txt::Txt;
 
     /// Spawns the worker elevated via `runas` with only non-secret CLI arguments
     /// (such as the IPC channel name).
-    pub async fn spawn_elevated_worker(exe_path: PathBuf, args: &[&str]) -> std::io::Result<usize> {
+    pub async fn spawn_elevated_worker(exe_path: PathBuf, args: &[Txt]) -> std::io::Result<usize> {
         let mut params_str = String::new();
         let mut sep = "";
         for arg in args {
