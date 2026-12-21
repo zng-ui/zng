@@ -10,6 +10,13 @@ use zng_task::{Progress, parking_lot::Mutex};
 use zng_txt::Txt;
 use zng_var::{IntoVar, ResponderVar, ResponseVar, Var, VarEq, VarValue, const_var, response_var, var};
 
+#[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+use zng_task::process::is_elevated;
+#[cfg(any(target_os = "android", target_arch = "wasm32"))]
+fn is_elevated() -> std::io::Result<bool> {
+    Ok(false)
+}
+
 use crate::{
     exit_code,
     task::{SetupTask, SetupTaskError, SetupTaskType, TaskTypeId},
@@ -842,7 +849,7 @@ async fn prepare_install(config: InstallConfig, update: Option<UninstallConfig>)
         return Err(SetupError::corrupted_op_config("InstallConfig"));
     }
 
-    let is_elevated = match zng_task::process::is_elevated() {
+    let is_elevated = match is_elevated() {
         Ok(b) => b,
         Err(e) => return Err(SetupError::op_error(SetupTaskError::other(e), SetupErrorState::Canceled)),
     };
@@ -973,7 +980,7 @@ async fn cancel_prepared(config: PreparedInstallConfig) -> Result<(), SetupError
         return Err(SetupError::corrupted_op_config("PreparedInstallConfig"));
     }
 
-    let is_elevated = zng_task::process::is_elevated().unwrap_or(false);
+    let is_elevated = is_elevated().unwrap_or(false);
 
     let mut errors = vec![];
 
@@ -1044,7 +1051,7 @@ async fn commit_install(config: PreparedInstallConfig) -> Result<UninstallConfig
         return Err(SetupError::corrupted_op_config("PreparedInstallConfig"));
     }
 
-    let is_elevated = zng_task::process::is_elevated().unwrap_or(false);
+    let is_elevated = is_elevated().unwrap_or(false);
 
     let mut errors = vec![];
     let mut uninstall_cfg = vec![];
@@ -1204,7 +1211,7 @@ async fn uninstall(config: UninstallConfig) -> Result<(), SetupError> {
         }
     };
 
-    let is_elevated = zng_task::process::is_elevated().unwrap_or(false);
+    let is_elevated = is_elevated().unwrap_or(false);
     let hint_elevate: Vec<_> = task_types
         .iter()
         .zip(&config.cfg)
@@ -1293,7 +1300,7 @@ async fn validate_uninstall(config: UninstallConfig) -> Result<UninstallConfig, 
         task_types.push(SETUP_SV.read().task_type(id));
     }
 
-    let is_elevated = match zng_task::process::is_elevated() {
+    let is_elevated = match is_elevated() {
         Ok(b) => b,
         Err(e) => return Err(SetupError::op_error(SetupTaskError::other(e), SetupErrorState::Canceled)),
     };
