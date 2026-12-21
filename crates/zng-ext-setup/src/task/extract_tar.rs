@@ -2,6 +2,7 @@ use std::{
     collections::HashSet,
     fmt, fs, io,
     path::{Path, PathBuf},
+    pin::Pin,
     sync::Arc,
 };
 
@@ -10,7 +11,10 @@ use zng_txt::{ToTxt as _, Txt, formatx};
 use zng_unit::ByteUnits as _;
 use zng_var::{expr_var, var};
 
-use crate::task::{InstallTaskError, SetupTaskError};
+use crate::{
+    SfxClient,
+    task::{InstallTaskError, SetupTaskError},
+};
 
 /// Setup task that extracts TAR container to a new or existing directory
 /// on install and removes these files on uninstall.
@@ -77,8 +81,10 @@ impl ExtractTar {
 
         let mut entries = HashSet::new();
 
+        let (tar_len, tar) = args.config.tar.open_blocking()?;
+
         // prepare progress reporting
-        let tar = zng_task::io::Measure::new(args.config.tar, args.config.tar_len.bytes(), 0.bytes());
+        let tar = zng_task::io::Measure::new(tar, tar_len.bytes(), 0.bytes());
         let progress_name = var(Txt::default());
         let progress = expr_var! {
             let metrics = #{tar.metrics()};
@@ -379,6 +385,10 @@ impl super::SetupTask for ExtractTar {
         "zng-setup/ExtractTar".into()
     }
 
+    fn hint_install_elevates(args: &Self::InstallConfig) -> bool {
+        super::hint_path_requires_elevation(&args.target_dir).unwrap_or(false)
+    }
+
     async fn prepare_install(args: super::PrepareInstallArgs<Self>) -> Result<Self::PrepareInstall, SetupTaskError> {
         zng_task::wait(move || Self::prepare_install_blocking(args)).await
     }
@@ -396,6 +406,10 @@ impl super::SetupTask for ExtractTar {
         Ok(())
     }
 
+    fn hint_uninstall_elevates(args: &Self::Install) -> bool {
+        super::hint_path_requires_elevation(&args.target_dir).unwrap_or(false)
+    }
+
     async fn validate_uninstall(args: super::ValidateUninstallArgs<Self>) -> Result<Self::Install, SetupTaskError> {
         zng_task::wait(move || Self::validate_uninstall_blocking(args)).await
     }
@@ -407,13 +421,68 @@ impl super::SetupTask for ExtractTar {
 
 const TEMP_STATE: &str = ".zng-setup-ExtractTar";
 
-/// Config for [`ExtractTar`]
+/// Represents the data source for [`ExtractTar`].
 #[non_exhaustive]
+#[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+pub enum TarSource {
+    /// Extract from a .tar file.
+    ///
+    /// Does not support compressed files, just .tar.
+    File(PathBuf),
+    /// Extract from a SFX server.
+    Sfx {
+        /// Connected client.
+        client: SfxClient,
+        /// Entry name.
+        name: Txt,
+    },
+}
+impl TarSource {
+    /// Open the TAR stream.
+    ///
+    /// Returns the estimated total length and stream. The estimated length is only useful for progress reporting,
+    // it may not be accurate, or 0 meaning indeterminate.
+    pub fn open_blocking(&self) -> Result<(u64, Box<dyn std::io::Read>), SetupTaskError> {
+        match self {
+            TarSource::File(p) => {
+                let file = std::fs::File::open(p).map_err(|e| SetupTaskError::io(p.clone(), e))?;
+                let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+                Ok((len, Box::new(file)))
+            }
+            TarSource::Sfx { client, name } => {
+                let stream = client.read_blocking(name).map_err(SetupTaskError::other)?;
+                let len = client.info(name).unwrap().exact_len.unwrap_or(0);
+                Ok((len, Box::new(stream)))
+            }
+        }
+    }
+
+    /// Open the TAR stream.
+    ///
+    /// Returns the estimated total length and stream. The estimated length is only useful for progress reporting,
+    // it may not be accurate, or 0 meaning indeterminate.
+    pub async fn open(&self) -> Result<(u64, Pin<Box<dyn zng_task::io::AsyncRead>>), SetupTaskError> {
+        match self {
+            TarSource::File(p) => {
+                let file = zng_task::fs::File::open(p).await.map_err(|e| SetupTaskError::io(p.clone(), e))?;
+                let len = file.metadata().await.map(|m| m.len()).unwrap_or(0);
+                Ok((len, Box::pin(file)))
+            }
+            TarSource::Sfx { client, name } => {
+                let stream = client.read(name).await.map_err(SetupTaskError::other)?;
+                let len = client.info(name).unwrap().exact_len.unwrap_or(0);
+                Ok((len, Box::pin(stream)))
+            }
+        }
+    }
+}
+
+/// Config for [`ExtractTar`].
+#[non_exhaustive]
+#[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ExtractTarConfig {
-    /// estimated length of `tar`, used for progress reporting only. Pass `0` for indeterminate.
-    pub tar_len: u64,
     /// TAR stream from start to end. Must contain only directory and file entries.
-    pub tar: Box<dyn io::Read + Send>,
+    pub tar: TarSource,
     /// Directory that will be created or merged with the `tar` root directory.
     pub target_dir: PathBuf,
 
@@ -421,29 +490,26 @@ pub struct ExtractTarConfig {
     pub strict: bool,
 }
 impl ExtractTarConfig {
-    /// New config.
+    /// New config from a .tar file.
     ///
-    /// * `tar_len` estimated length of `tar`, used for progress reporting only. Pass `0` for indeterminate.
-    /// * `tar` must read only a TAR stream from start to end. Must contain only directory and file entries.
-    /// * `target_dir` Directory that will be created or merged with the `tar` root directory.
-    ///
-    /// If all entries share a common first path component (for example, `my-app/bin/app.exe` and `my-app/README.md`),
-    /// that directory is created inside `target_dir`. To extract files directly into `target_dir`, the entries must
-    /// not have a common leading directory component.
-    pub fn new(tar_len: u64, tar: Box<dyn io::Read + Send>, target_dir: PathBuf) -> Self {
+    /// Does not support compressed files.
+    pub fn from_file(file: PathBuf, target_dir: PathBuf) -> Self {
         Self {
-            tar_len,
-            tar,
+            tar: TarSource::File(file),
             target_dir,
             strict: false,
         }
     }
 
-    /// New config from a [`SfxClient`] read stream.
+    /// New config from a [`SfxClient`] entry.
     ///
     /// [`SfxClient`]: crate::SfxClient
-    pub fn from_sfx(tar: crate::SfxReadBlocking, target_dir: PathBuf) -> Self {
-        Self::new(tar.exact_len().unwrap_or(0), Box::new(tar), target_dir)
+    pub fn from_sfx(client: SfxClient, name: Txt, target_dir: PathBuf) -> Self {
+        Self {
+            tar: TarSource::Sfx { client, name },
+            target_dir,
+            strict: false,
+        }
     }
 
     /// Enable strict errors.

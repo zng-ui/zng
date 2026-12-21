@@ -14,7 +14,15 @@ pub enum RegisterUninstaller {}
 
 /// Config for [`RegisterUninstaller`].
 #[non_exhaustive]
+#[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
 pub struct RegisterUninstallerConfig {
+    /// Register file associations for all users on the local machine.
+    ///
+    /// If enabled setup must run as administrator.
+    ///
+    /// Enabled by default.
+    pub all_users: bool,
+
     /// Globally unique ID of the app.
     ///
     /// This must be the same ID as previous versions if the installer is updating.
@@ -86,6 +94,7 @@ impl RegisterUninstallerConfig {
     /// is only valid if the setup app is implemented on the same app executable.
     pub fn new(uninstaller: PathBuf, args: Vec<Txt>, silent_args: Vec<Txt>, install_location: PathBuf) -> Self {
         Self {
+            all_users: true,
             uninstaller,
             args,
             silent_args,
@@ -118,6 +127,9 @@ impl RegisterUninstallerConfig {
 pub struct PrepareInstallData {
     update: Option<InstallData>,
 
+    #[serde(default = "default_all_users")]
+    all_users: bool,
+
     app_id: Txt,
     uninstall: String,
     quiet_uninstall: String,
@@ -134,7 +146,13 @@ pub struct PrepareInstallData {
 #[doc(hidden)]
 #[derive(Debug, PartialEq, Clone, serde::Serialize, serde::Deserialize)]
 pub struct InstallData {
+    #[serde(default = "default_all_users")]
+    all_users: bool,
     app_id: Txt,
+}
+// TODO(breaking) remove this
+fn default_all_users() -> bool {
+    true
 }
 
 impl super::SetupTask for RegisterUninstaller {
@@ -146,6 +164,10 @@ impl super::SetupTask for RegisterUninstaller {
 
     fn task_type_id() -> super::TaskTypeId {
         "zng-setup/RegisterUninstaller".into()
+    }
+
+    fn hint_install_elevates(args: &Self::InstallConfig) -> bool {
+        args.all_users
     }
 
     async fn prepare_install(args: super::PrepareInstallArgs<Self>) -> Result<Self::PrepareInstall, SetupTaskError> {
@@ -206,6 +228,7 @@ impl super::SetupTask for RegisterUninstaller {
             exe
         }
         Ok(PrepareInstallData {
+            all_users: d.all_users,
             update: args.update,
             app_id,
             uninstall: cmd(uninstaller.clone(), d.args),
@@ -223,8 +246,12 @@ impl super::SetupTask for RegisterUninstaller {
 
     async fn install(args: super::InstallArgs<Self>) -> Result<Self::Install, InstallTaskError<Self::Install>> {
         fn register(d: &PrepareInstallData) -> windows_registry::Result<()> {
-            let key =
-                windows_registry::LOCAL_MACHINE.create(format!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{}", d.app_id))?;
+            let key = if d.all_users {
+                windows_registry::LOCAL_MACHINE
+            } else {
+                windows_registry::CURRENT_USER
+            }
+            .create(format!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{}", d.app_id))?;
             key.set_string("UninstallString", &d.uninstall)?;
             key.set_string("QuietUninstallString", &d.quiet_uninstall)?;
             key.set_string("DisplayName", &d.display_name)?;
@@ -249,7 +276,8 @@ impl super::SetupTask for RegisterUninstaller {
             && u.app_id != args.data.app_id
             && let Err(e) = {
                 let app_id = u.app_id.clone();
-                zng_task::wait(move || unregister(&app_id)).await
+                let all_users = u.all_users;
+                zng_task::wait(move || unregister(&app_id, all_users)).await
             }
         {
             match e {
@@ -259,6 +287,7 @@ impl super::SetupTask for RegisterUninstaller {
         }
 
         let data = InstallData {
+            all_users: args.data.all_users,
             app_id: args.data.app_id.clone(),
         };
         if let Err(e) = zng_task::wait(move || register(&args.data)).await {
@@ -274,6 +303,10 @@ impl super::SetupTask for RegisterUninstaller {
         Ok(data)
     }
 
+    fn hint_uninstall_elevates(args: &Self::Install) -> bool {
+        args.all_users
+    }
+
     async fn cancel_install(_: super::CancelInstallArgs<Self>) -> Result<(), SetupTaskError> {
         Ok(())
     }
@@ -283,14 +316,19 @@ impl super::SetupTask for RegisterUninstaller {
     }
 
     async fn uninstall(args: super::UninstallArgs<Self>) -> Result<(), SetupTaskError> {
-        zng_task::wait(move || unregister(&args.data.app_id)).await
+        zng_task::wait(move || unregister(&args.data.app_id, args.data.all_users)).await
     }
 }
 
-fn unregister(app_id: &str) -> Result<(), SetupTaskError> {
+fn unregister(app_id: &str, all_users: bool) -> Result<(), SetupTaskError> {
     const ERROR_FILE_NOT_FOUND: i32 = 2;
     let key = format!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{app_id}");
-    if let Err(e) = windows_registry::LOCAL_MACHINE.remove_tree(&key)
+    if let Err(e) = if all_users {
+        windows_registry::LOCAL_MACHINE
+    } else {
+        windows_registry::CURRENT_USER
+    }
+    .remove_tree(&key)
         && e.code().0 != ERROR_FILE_NOT_FOUND
     {
         return Err(SetupTaskError::other(e));

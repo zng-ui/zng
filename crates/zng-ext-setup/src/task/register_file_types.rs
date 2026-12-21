@@ -11,6 +11,7 @@ pub enum RegisterFileTypes {}
 
 /// Config for [`RegisterFileTypes`].
 #[non_exhaustive]
+#[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
 pub struct RegisterFileTypesConfig {
     /// Register file associations for all users on the local machine.
     ///
@@ -97,6 +98,10 @@ impl super::SetupTask for RegisterFileTypes {
 
     fn task_type_id() -> super::TaskTypeId {
         "zng-setup/RegisterFileTypes".into()
+    }
+
+    fn hint_install_elevates(args: &Self::InstallConfig) -> bool {
+        args.all_users
     }
 
     async fn prepare_install(args: super::PrepareInstallArgs<Self>) -> Result<Self::PrepareInstall, SetupTaskError> {
@@ -186,6 +191,10 @@ impl super::SetupTask for RegisterFileTypes {
 
     async fn cancel_install(_: super::CancelInstallArgs<Self>) -> Result<(), SetupTaskError> {
         Ok(())
+    }
+
+    fn hint_uninstall_elevates(args: &Self::Install) -> bool {
+        args.all_users
     }
 
     async fn validate_uninstall(args: super::ValidateUninstallArgs<Self>) -> Result<Self::Install, SetupTaskError> {

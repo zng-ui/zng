@@ -2,6 +2,9 @@
 //!
 //! See [`SetupTask`] docs for a description of the steps an install or uninstall task runs.
 
+pub(crate) mod elevated_worker;
+pub use elevated_worker::hint_path_requires_elevation;
+
 mod extract_tar;
 pub use extract_tar::{ExtractTar, ExtractTarConfig};
 
@@ -66,18 +69,23 @@ impl fmt::Display for TaskTypeId {
 ///
 /// # Install Steps
 ///
-/// 1 - If the user did not cancel, [`SetupTask::prepare_install`] is called.
-/// 2.a - If did not cancel, [`SetupTask::install`] is called, the user cannot cancel once this starts.
-/// 2.b - If did cancel, [`SetupTask::cancel_install`] is called.
+/// 1 - [`SetupTask::hint_install_elevates`] is called, if `true` the user is prompted for administrator rights.
+/// 2 - If the user did not cancel, [`SetupTask::prepare_install`] is called.
+/// 3.a - If did not cancel, [`SetupTask::install`] is called, the user cannot cancel once this starts.
+/// 3.b - If did cancel, [`SetupTask::cancel_install`] is called.
 ///
-/// Note that steps 1 and 2 might not run on the same process. A case where this happens is a self-updater
+/// Note that steps 2 and 3 might not run on the same process. A case where this happens is a self-updater
 /// that starts preparing to install the update while it is still running.
+///
+/// Note that if `hint_install_elevates` is `false` and a step can fail with [`SetupTaskError::RetryElevated`]
+/// to request it anyway, in this case the user will be prompted mid install.
 ///
 /// # Uninstall Steps
 ///
 /// 1 - [`SetupTask::Install`] data is deserialized from the install log.
-/// 2 - [`SetupTask::validate_uninstall`] is called.
-/// 3 - If did not cancel, [`SetupTask::uninstall`] is called.
+/// 2 - [`SetupTask::hint_uninstall_elevates`] is called.
+/// 3 - [`SetupTask::validate_uninstall`] is called.
+/// 4 - If did not cancel, [`SetupTask::uninstall`] is called.
 ///
 /// # Register
 ///
@@ -89,10 +97,21 @@ impl fmt::Display for TaskTypeId {
 /// The `async` functions must not block on IO, offload all blocking IO to [`zng_task::wait`].
 /// CPU heavy operations are ok, the tasks run in worker threads.
 ///
+/// # Elevated Steps
+///
+/// Before any setup task starts [`SetupTask::hint_install_elevates`] or [`SetupTask::hint_uninstall_elevates`] are called for all tasks,
+/// if any hints `true` and elevated worker process is spawned immediately, this causes a system prompt to show for the user. Setup operations
+/// proceed on the current process, tasks that hinted elevation run elevated, if a step fail with [`SetupTaskError::RetryElevated`] it
+/// runs again elevated.
+///
+/// Note that if the current process already [`is_elevated`] the hint functions are not called. A `is_elevated` flag is provided by
+/// eah step args type.
+///
 /// [`SETUP.register_task_type`]: crate::SETUP::register_task_type
+/// [`is_elevated`]: zng_task::process::is_elevated
 pub trait SetupTask: Sized {
     /// Install config type.
-    type InstallConfig: Any + Send;
+    type InstallConfig: ConfigValue;
     /// Prepared install data type.
     type PrepareInstall: ConfigValue;
     /// Installed data type.
@@ -100,6 +119,15 @@ pub trait SetupTask: Sized {
 
     /// Unique ID for the task type.
     fn task_type_id() -> TaskTypeId;
+
+    /// Gets if `prepare_install` or `install` will likely fail with [`SetupTaskError::RetryElevated`] for the given args if not run elevated.
+    ///
+    /// This causes `SETUP` to spawn the elevated worker immediately, improving the user experience as the dialog shows
+    /// as soon as they click install.
+    fn hint_install_elevates(args: &Self::InstallConfig) -> bool {
+        let _ = args;
+        false
+    }
 
     /// Run all expensive install operations that can run without affecting the system or previous installs.
     ///
@@ -138,6 +166,15 @@ pub trait SetupTask: Sized {
     /// [`prepare_install`]: Self::prepare_install
     /// [`install`]: Self::install
     fn cancel_install(args: CancelInstallArgs<Self>) -> impl Future<Output = Result<(), SetupTaskError>> + Send + 'static;
+
+    /// Gets if `validate_uninstall` or `uninstall` will likely fail with [`SetupTaskError::RetryElevated`] for the given args if not run elevated.
+    ///
+    /// This causes `SETUP` to spawn the elevated worker immediately, improving the user experience as the dialog shows
+    /// as soon as they click uninstall.
+    fn hint_uninstall_elevates(args: &Self::Install) -> bool {
+        let _ = args;
+        false
+    }
 
     /// Validate the install state for uninstall.
     ///
@@ -186,6 +223,9 @@ pub struct PrepareInstallArgs<T: SetupTask> {
     /// If possible check this flag often and return immediately on cancel. The *prepare install*
     /// step is not expected to cleanup on cancel, just return immediately.
     pub cancel: Var<bool>,
+
+    /// Current process is running as admin/root.
+    pub is_elevated: bool,
 }
 
 /// Arguments for [`SetupTask::install`].
@@ -196,6 +236,9 @@ pub struct InstallArgs<T: SetupTask> {
 
     /// Progress indicator for the task cancellation. Starts as [`Progress::indeterminate`] by default.
     pub progress: Var<Progress>,
+
+    /// Current process is running as admin/root.
+    pub is_elevated: bool,
 }
 
 /// Arguments for [`SetupTask::cancel_install`].
@@ -208,6 +251,9 @@ pub struct CancelInstallArgs<T: SetupTask> {
 
     /// Progress indicator for the task cancellation. Starts as [`Progress::indeterminate`] by default.
     pub progress: Var<Progress>,
+
+    /// Current process is running as admin/root.
+    pub is_elevated: bool,
 }
 
 /// Arguments for [`SetupTask::validate_uninstall`].
@@ -222,6 +268,9 @@ pub struct ValidateUninstallArgs<T: SetupTask> {
     ///
     /// If possible check this flag often and return immediately on cancel.
     pub cancel: Var<bool>,
+
+    /// Current process is running as admin/root.
+    pub is_elevated: bool,
 }
 
 /// Arguments for [`SetupTask::uninstall`].
@@ -231,6 +280,9 @@ pub struct UninstallArgs<T: SetupTask> {
     pub data: T::Install,
     /// Progress indicator for the task uninstall. Continues from [`ValidateUninstallArgs::progress`].
     pub progress: Var<Progress>,
+
+    /// Current process is running as admin/root.
+    pub is_elevated: bool,
 }
 
 /// Represents a [`SetupTask`] step error.
@@ -251,6 +303,8 @@ pub enum SetupTaskError {
     Io(Vec<(PathBuf, Arc<std::io::Error>)>),
     /// Other errors.
     Other(Vec<Arc<dyn Error + Send + Sync>>),
+    /// Task canceled because it needs to run with admin rights (or as root in Unix).
+    RetryElevated,
 }
 impl SetupTaskError {
     /// New `Io` error with a single entry.
@@ -298,6 +352,7 @@ impl PartialEq for SetupTaskError {
             (Self::UnknownType(a), Self::UnknownType(b)) => a == b,
             (Self::Io(a), Self::Io(b)) => a.len() == b.len() && a.iter().zip(b).all(|(a, b)| Arc::ptr_eq(&a.1, &b.1) && a.0 == b.0),
             (Self::Other(a), Self::Other(b)) => a.len() == b.len() && a.iter().zip(b).all(|(a, b)| Arc::ptr_eq(a, b)),
+            (Self::RetryElevated, Self::RetryElevated) => true,
             _ => false,
         }
     }
@@ -305,9 +360,9 @@ impl PartialEq for SetupTaskError {
 impl fmt::Display for SetupTaskError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            SetupTaskError::CorruptedTaskData(e) => write!(f, "corrupted task data, {e}"),
-            SetupTaskError::UnknownType(t) => write!(f, "unknown task type {t}"),
-            SetupTaskError::Io(e) => {
+            Self::CorruptedTaskData(e) => write!(f, "corrupted task data, {e}"),
+            Self::UnknownType(t) => write!(f, "unknown task type {t}"),
+            Self::Io(e) => {
                 let tab = if e.len() > 1 { "   " } else { "" };
                 let mut sep = "";
                 if e.len() > 1 {
@@ -320,7 +375,7 @@ impl fmt::Display for SetupTaskError {
                 }
                 if e.is_empty() { write!(f, "unknown io error") } else { Ok(()) }
             }
-            SetupTaskError::Other(e) => {
+            Self::Other(e) => {
                 let tab = if e.len() > 1 { "   " } else { "" };
                 let mut sep = "";
                 if e.len() > 1 {
@@ -332,16 +387,18 @@ impl fmt::Display for SetupTaskError {
                 }
                 if e.is_empty() { write!(f, "unknown error") } else { Ok(()) }
             }
+            Self::RetryElevated => write!(f, "retry elevated"),
         }
     }
 }
 impl Error for SetupTaskError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            SetupTaskError::CorruptedTaskData(e) => Some(&**e),
+            Self::CorruptedTaskData(e) => Some(&**e),
             Self::UnknownType(_) => None,
             Self::Io(e) => Some(&e.first()?.1),
-            SetupTaskError::Other(e) => Some(&**e.first()?),
+            Self::Other(e) => Some(&**e.first()?),
+            Self::RetryElevated => None,
         }
     }
 }
@@ -400,33 +457,43 @@ fn value_de<T: ConfigValue>(raw: RawConfigValue) -> Result<T, SetupTaskError> {
 }
 
 #[derive(Clone)]
+#[allow(clippy::type_complexity)]
 pub(crate) struct SetupTaskType {
     pub task_type_id: fn() -> TaskTypeId,
-    #[allow(clippy::type_complexity)]
+
+    pub hint_install_elevates: fn(&dyn Any) -> bool,
     pub prepare_install:
-        fn(Box<dyn Any + Send>, Option<RawConfigValue>, Var<Progress>, Var<bool>) -> BoxFutResult<RawConfigValue, SetupTaskError>,
-    pub install: fn(RawConfigValue, Var<Progress>) -> BoxFutResult<RawConfigValue, InstallTaskError<RawConfigValue>>,
-    pub cancel_install: fn(RawConfigValue, Var<Progress>) -> BoxFutResult<(), SetupTaskError>,
-    pub validate_uninstall: fn(RawConfigValue, Var<Progress>, Var<bool>) -> BoxFutResult<RawConfigValue, SetupTaskError>,
-    pub uninstall: fn(RawConfigValue, Var<Progress>) -> BoxFutResult<(), SetupTaskError>,
+        fn(Box<dyn Any + Send>, Option<RawConfigValue>, Var<Progress>, Var<bool>, bool) -> BoxFutResult<RawConfigValue, SetupTaskError>,
+    pub install: fn(RawConfigValue, Var<Progress>, bool) -> BoxFutResult<RawConfigValue, InstallTaskError<RawConfigValue>>,
+    pub cancel_install: fn(RawConfigValue, Var<Progress>, bool) -> BoxFutResult<(), SetupTaskError>,
+
+    pub hint_uninstall_elevates: fn(&RawConfigValue) -> bool,
+    pub validate_uninstall: fn(RawConfigValue, Var<Progress>, Var<bool>, bool) -> BoxFutResult<RawConfigValue, SetupTaskError>,
+    pub uninstall: fn(RawConfigValue, Var<Progress>, bool) -> BoxFutResult<(), SetupTaskError>,
 }
 impl SetupTaskType {
     /// New task instance.
     pub fn new<T: SetupTask>() -> Self {
         Self {
             task_type_id: T::task_type_id,
+            hint_install_elevates: Self::raw_hint_install_elevates::<T>,
             prepare_install: Self::raw_prepare_install::<T>,
             install: Self::raw_install::<T>,
             cancel_install: Self::raw_cancel_install::<T>,
+            hint_uninstall_elevates: Self::raw_hint_uninstall_elevates::<T>,
             validate_uninstall: Self::raw_validate_uninstall::<T>,
             uninstall: Self::raw_uninstall::<T>,
         }
+    }
+    fn raw_hint_install_elevates<T: SetupTask>(args: &dyn Any) -> bool {
+        T::hint_install_elevates(args.downcast_ref().unwrap())
     }
     fn raw_prepare_install<T: SetupTask>(
         config: Box<dyn Any + Send>,
         update: Option<RawConfigValue>,
         progress: Var<Progress>,
         cancel: Var<bool>,
+        is_elevated: bool,
     ) -> BoxFutResult<RawConfigValue, SetupTaskError> {
         Box::pin(async move {
             let args = PrepareInstallArgs {
@@ -437,6 +504,7 @@ impl SetupTaskType {
                 },
                 progress,
                 cancel,
+                is_elevated,
             };
             let r = T::prepare_install(args).await?;
             Ok(RawConfigValue::serialize(r).unwrap())
@@ -445,6 +513,7 @@ impl SetupTaskType {
     fn raw_install<T: SetupTask>(
         data: RawConfigValue,
         progress: Var<Progress>,
+        is_elevated: bool,
     ) -> BoxFutResult<RawConfigValue, InstallTaskError<RawConfigValue>> {
         Box::pin(async move {
             let args = InstallArgs {
@@ -459,6 +528,7 @@ impl SetupTaskType {
                     }
                 },
                 progress,
+                is_elevated,
             };
             match T::install(args).await {
                 Ok(r) => Ok(RawConfigValue::serialize(r).unwrap()),
@@ -469,35 +539,49 @@ impl SetupTaskType {
             }
         })
     }
-    fn raw_cancel_install<T: SetupTask>(data: RawConfigValue, progress: Var<Progress>) -> BoxFutResult<(), SetupTaskError> {
+    fn raw_cancel_install<T: SetupTask>(
+        data: RawConfigValue,
+        progress: Var<Progress>,
+        is_elevated: bool,
+    ) -> BoxFutResult<(), SetupTaskError> {
         Box::pin(async move {
             let args = CancelInstallArgs {
                 data: value_de(data)?,
                 progress,
+                is_elevated,
             };
             T::cancel_install(args).await
         })
+    }
+    fn raw_hint_uninstall_elevates<T: SetupTask>(args: &RawConfigValue) -> bool {
+        match args.clone().deserialize() {
+            Ok(a) => T::hint_uninstall_elevates(&a),
+            Err(_) => false,
+        }
     }
     fn raw_validate_uninstall<T: SetupTask>(
         data: RawConfigValue,
         progress: Var<Progress>,
         cancel: Var<bool>,
+        is_elevated: bool,
     ) -> BoxFutResult<RawConfigValue, SetupTaskError> {
         Box::pin(async move {
             let args = ValidateUninstallArgs {
                 data: value_de(data)?,
                 progress,
                 cancel,
+                is_elevated,
             };
             let r = T::validate_uninstall(args).await?;
             Ok(RawConfigValue::serialize(r).unwrap())
         })
     }
-    fn raw_uninstall<T: SetupTask>(data: RawConfigValue, progress: Var<Progress>) -> BoxFutResult<(), SetupTaskError> {
+    fn raw_uninstall<T: SetupTask>(data: RawConfigValue, progress: Var<Progress>, is_elevated: bool) -> BoxFutResult<(), SetupTaskError> {
         Box::pin(async move {
             let args = UninstallArgs {
                 data: value_de(data)?,
                 progress,
+                is_elevated,
             };
             T::uninstall(args).await
         })

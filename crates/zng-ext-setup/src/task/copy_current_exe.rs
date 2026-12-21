@@ -18,6 +18,10 @@ impl SetupTask for CopyCurrentExe {
         "zng-setup/CopyCurrentExe".into()
     }
 
+    fn hint_install_elevates(args: &Self::InstallConfig) -> bool {
+        super::hint_path_requires_elevation(&args.destination_exe).unwrap_or(false)
+    }
+
     async fn prepare_install(args: super::PrepareInstallArgs<Self>) -> Result<Self::PrepareInstall, SetupTaskError> {
         let exe = match std::env::current_exe() {
             Ok(p) => p,
@@ -62,6 +66,10 @@ impl SetupTask for CopyCurrentExe {
         Ok(())
     }
 
+    fn hint_uninstall_elevates(args: &Self::Install) -> bool {
+        super::hint_path_requires_elevation(&args.destination_exe).unwrap_or(false)
+    }
+
     async fn validate_uninstall(args: super::ValidateUninstallArgs<Self>) -> Result<Self::Install, SetupTaskError> {
         Ok(args.data)
     }
@@ -78,6 +86,7 @@ impl SetupTask for CopyCurrentExe {
 
 /// Config for [`CopyCurrentExe`].
 #[non_exhaustive]
+#[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
 pub struct CopyCurrentExeConfig {
     /// Current exe is copied to this path.
     pub destination_exe: PathBuf,

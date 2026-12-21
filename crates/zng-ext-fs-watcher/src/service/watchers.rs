@@ -191,7 +191,7 @@ impl Watchers {
                 }
                 notify::ErrorKind::InvalidConfig(e) => unreachable!("{e:?}"),
                 notify::ErrorKind::WatchNotFound => unreachable!(),
-                _ => todo!(),
+                _ => unreachable!(),
             }
         }
         Ok(())

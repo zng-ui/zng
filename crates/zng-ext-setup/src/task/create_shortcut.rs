@@ -41,6 +41,10 @@ impl super::SetupTask for CreateShortcut {
         "zng-setup/CreateShortcut".into()
     }
 
+    fn hint_install_elevates(args: &Self::InstallConfig) -> bool {
+        super::hint_path_requires_elevation(&args.link_file).unwrap_or(false)
+    }
+
     #[cfg(windows)]
     async fn prepare_install(args: super::PrepareInstallArgs<Self>) -> Result<Self::PrepareInstall, SetupTaskError> {
         let c = common_prepare_install(args.config);
@@ -172,6 +176,10 @@ impl super::SetupTask for CreateShortcut {
         Ok(())
     }
 
+    fn hint_uninstall_elevates(args: &Self::Install) -> bool {
+        super::hint_path_requires_elevation(&args.link_file).unwrap_or(false)
+    }
+
     async fn validate_uninstall(args: super::ValidateUninstallArgs<Self>) -> Result<Self::Install, SetupTaskError> {
         Ok(args.data)
     }
@@ -188,6 +196,7 @@ impl super::SetupTask for CreateShortcut {
 
 /// Config for [`CreateShortcut`].
 #[non_exhaustive]
+#[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
 pub struct CreateShortcutConfig {
     /// Path to the shortcut, without extension.
     pub link_file: PathBuf,

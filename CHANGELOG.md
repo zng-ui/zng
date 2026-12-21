@@ -4,6 +4,11 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+* Refactor `SETUP` API to support running steps in elevated worker.
+    - **Breaking** `SetupTask::InstallConfig` now also needs to be serializable.
+    - **Breaking** `ExtractTarConfig` now only supports TAR files and SFX entries.
+    - Can now send `SfxClient` over IPC channels.
+* Add `RegisterUninstallerConfig::all_users`.
 
 ## 0.26.4
 
@@ -12,6 +17,7 @@ All notable changes to this project are documented in this file.
 * Implement entry source cleanup for `cargo zng res --tool tar`.
     - `[[entry]]` now has an optional `remove` value.
     - Now supports `name = "/"` for dir path, same behavior as `"/*"` but source dir is removed.
+* Add `zng::task::process::is_elevated`.
 * Implement `Worker::start_elevated` to run worker process as root on Linux and macOS.
 
 ## 0.26.3
