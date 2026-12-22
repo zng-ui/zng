@@ -1177,6 +1177,7 @@ impl animation::Transitionable for AnchorOffset {
 
 /// Options for [`AnchorMode::transform`].
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[non_exhaustive]
 pub enum AnchorTransform {
     /// Widget does not copy any position from the anchor widget.
     None,
@@ -1252,6 +1253,7 @@ impl_from_and_into_var! {
 
 /// Options for [`AnchorMode`] size constraints.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[non_exhaustive]
 pub enum AnchorSize {
     /// Widget does not copy any size from the anchor widget, the available size is infinite, the
     /// final size is the desired size.
@@ -1270,9 +1272,9 @@ pub enum AnchorSize {
     InnerBorder,
 }
 
-// TODO(breaking) add `corner_shape`.
 /// Defines what properties the layered widget takes from the anchor widget.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[non_exhaustive]
 pub struct AnchorMode {
     /// What transforms are copied from the anchor widget and applied as a *parent* transform of the widget.
     pub transform: AnchorTransform,

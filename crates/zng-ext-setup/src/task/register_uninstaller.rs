@@ -127,7 +127,6 @@ impl RegisterUninstallerConfig {
 pub struct PrepareInstallData {
     update: Option<InstallData>,
 
-    #[serde(default = "default_all_users")]
     all_users: bool,
 
     app_id: Txt,
@@ -146,13 +145,8 @@ pub struct PrepareInstallData {
 #[doc(hidden)]
 #[derive(Debug, PartialEq, Clone, serde::Serialize, serde::Deserialize)]
 pub struct InstallData {
-    #[serde(default = "default_all_users")]
     all_users: bool,
     app_id: Txt,
-}
-// TODO(breaking) remove this
-fn default_all_users() -> bool {
-    true
 }
 
 impl super::SetupTask for RegisterUninstaller {

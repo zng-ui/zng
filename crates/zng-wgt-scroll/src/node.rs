@@ -1501,22 +1501,19 @@ pub fn auto_scroll_node(child: impl IntoUiNode) -> UiNode {
                         if open {
                             let (wgt, wgt_id, closed) = auto_scroller_wgt();
 
-                            let anchor = AnchorMode {
-                                transform: zng_wgt_layer::AnchorTransform::CursorOnce {
-                                    offset: zng_wgt_layer::AnchorOffset {
-                                        place: Point::top_left(),
-                                        origin: Point::center(),
-                                    },
-                                    include_touch: true,
-                                    bounds: None,
+                            let mut anchor = AnchorMode::default();
+                            anchor.transform = zng_wgt_layer::AnchorTransform::CursorOnce {
+                                offset: zng_wgt_layer::AnchorOffset {
+                                    place: Point::top_left(),
+                                    origin: Point::center(),
                                 },
-                                min_size: zng_wgt_layer::AnchorSize::Unbounded,
-                                max_size: zng_wgt_layer::AnchorSize::Window,
-                                viewport_bound: true,
-                                corner_radius: false,
-                                visibility: true,
-                                interactivity: false,
+                                include_touch: true,
+                                bounds: None,
                             };
+                            anchor.min_size = zng_wgt_layer::AnchorSize::Unbounded;
+                            anchor.max_size = zng_wgt_layer::AnchorSize::Window;
+                            anchor.viewport_bound = true;
+                            anchor.corner_radius = false;
                             LAYERS.insert_anchored(LayerIndex::ADORNER, WIDGET.id(), anchor, wgt);
                             auto_scrolling = Some((wgt_id, closed));
                         }
