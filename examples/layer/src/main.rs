@@ -170,14 +170,11 @@ fn anchor_example() -> UiNode {
     ];
     let len = offsets.len();
     let idx = var(0);
-    let anchor_mode = idx.map(move |&i| AnchorMode {
-        transform: offsets[i].clone().into(),
-        min_size: layer::AnchorSize::Unbounded,
-        max_size: layer::AnchorSize::Unbounded,
-        visibility: true,
-        interactivity: false,
-        corner_radius: false,
-        viewport_bound: false,
+    let anchor_mode = idx.map(move |&i| {
+        let mut a = AnchorMode::default();
+        a.transform = offsets[i].clone().into();
+        a.corner_radius = false;
+        a
     });
 
     let next_offset: zng::handler::Handler<_> = hn!(|_| {
