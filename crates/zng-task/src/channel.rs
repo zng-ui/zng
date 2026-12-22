@@ -434,10 +434,9 @@ impl ChannelError {
     }
 
     /// New from other `error`.
-    pub fn disconnected_by(cause: impl std::error::Error + Send + Sync + 'static) -> Self {
-        // TODO(breaking) change to Into<Box<dyn Error>> to support string conversions
+    pub fn disconnected_by(cause: impl Into<Box<dyn std::error::Error + Send + Sync + 'static>>) -> Self {
         ChannelError::Disconnected {
-            cause: Some(Arc::new(cause)),
+            cause: Some(Arc::from(cause.into())),
         }
     }
 }
