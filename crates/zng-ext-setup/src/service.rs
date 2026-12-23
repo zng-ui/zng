@@ -1,14 +1,14 @@
 #![allow(clippy::result_large_err)]
 
 use core::fmt;
-use std::{any::Any, collections::VecDeque, io::Write, pin::Pin, sync::Arc};
+use std::{collections::VecDeque, io::Write, pin::Pin, sync::Arc};
 
 use zng_app::{event::app_local, update::UPDATES};
 use zng_clone_move::clmv;
 use zng_ext_config::RawConfigValue;
 use zng_task::{Progress, parking_lot::Mutex};
 use zng_txt::Txt;
-use zng_var::{IntoVar, ResponderVar, ResponseVar, Var, VarEq, VarValue, const_var, response_var, var};
+use zng_var::{AnyVarValue, IntoVar, ResponderVar, ResponseVar, Var, VarEq, VarValue, const_var, response_var, var};
 
 #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
 use zng_task::process::is_elevated;
@@ -19,7 +19,7 @@ fn is_elevated() -> std::io::Result<bool> {
 
 use crate::{
     exit_code,
-    task::{SetupTask, SetupTaskError, SetupTaskType, TaskTypeId},
+    task::{SetupTask, SetupTaskError, SetupTaskType, TaskTypeId, elevated_worker},
 };
 
 /// Setup service.
@@ -234,18 +234,78 @@ impl SETUP {
     }
 
     async fn spawn_elevated_worker(&self) -> Result<(), SetupTaskError> {
-        // !!: TODO, need to upgrade Worker<I, O> first
-        Err(SetupTaskError::RetryElevated)
+        let signal = {
+            let sv = SETUP_SV.read();
+            match &sv.elevated_worker {
+                ElevatedWorkerState::None => None,
+                ElevatedWorkerState::Spawning(s) => Some(s.clone()),
+                ElevatedWorkerState::Running(_) => return Ok(()),
+                ElevatedWorkerState::SpawnError(e) => return Err(e.clone()),
+            }
+        };
+        if let Some(s) = signal {
+            s.await;
+            let sv = SETUP_SV.read();
+            match &sv.elevated_worker {
+                ElevatedWorkerState::SpawnError(e) => Err(e.clone()),
+                ElevatedWorkerState::Running(_) => Ok(()),
+                ElevatedWorkerState::Spawning(_) | ElevatedWorkerState::None => unreachable!(),
+            }
+        } else {
+            let raced = {
+                let mut sv = SETUP_SV.write();
+                match &sv.elevated_worker {
+                    ElevatedWorkerState::None => {
+                        sv.elevated_worker = ElevatedWorkerState::Spawning(zng_task::SignalOnce::new());
+                        false
+                    }
+                    _ => true, // other request raced between first read lock and this
+                }
+            };
+            if raced {
+                return Box::pin(SETUP.spawn_elevated_worker()).await;
+            }
+
+            let (state, result) = match elevated_worker::app_spawn().await {
+                Ok(w) => (ElevatedWorkerState::Running(w), Ok(())),
+                Err(e) => {
+                    let e = SetupTaskError::io(std::env::current_exe().unwrap_or_default(), e);
+                    (ElevatedWorkerState::SpawnError(e.clone()), Err(e))
+                }
+            };
+            let mut sv = SETUP_SV.write();
+            match std::mem::replace(&mut sv.elevated_worker, state) {
+                ElevatedWorkerState::Spawning(s) => s.set(),
+                ElevatedWorkerState::None | ElevatedWorkerState::Running(_) | ElevatedWorkerState::SpawnError(_) => unreachable!(),
+            }
+            result
+        }
+    }
+
+    async fn with_elevated_worker<R>(&self, f: impl FnOnce(&mut elevated_worker::Client) -> R) -> Result<R, SetupTaskError> {
+        self.spawn_elevated_worker().await?;
+        match &mut SETUP_SV.write().elevated_worker {
+            ElevatedWorkerState::Running(c) => Ok(f(c)),
+            _ => unreachable!(),
+        }
     }
 }
 
 type SetupOp = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+enum ElevatedWorkerState {
+    None,
+    Spawning(zng_task::SignalOnce),
+    SpawnError(SetupTaskError),
+    Running(elevated_worker::Client),
+}
 
 pub(crate) struct Setup {
     task_types: Vec<SetupTaskType>,
     queue: Mutex<VecDeque<SetupOp>>, // Mutex for +Sync only
     status: Var<SetupStatus>,
     cancel: Var<bool>,
+    elevated_worker: ElevatedWorkerState,
 }
 app_local! {
     pub(crate) static SETUP_SV: Setup = Setup {
@@ -259,6 +319,7 @@ app_local! {
         queue: Mutex::default(),
         status: var(SetupStatus::Idle),
         cancel: var(false),
+        elevated_worker: ElevatedWorkerState::None,
     };
 }
 
@@ -267,7 +328,7 @@ app_local! {
 /// [`SETUP.install`]: SETUP::install
 #[derive(Default)]
 pub struct InstallConfig {
-    cfg: Vec<(SetupTaskType, Box<dyn Any + Send>)>,
+    cfg: Vec<(SetupTaskType, Box<dyn AnyVarValue>)>,
     tasks: Vec<(TaskTypeId, Txt)>,
 }
 impl InstallConfig {
@@ -350,11 +411,17 @@ impl fmt::Debug for InstallConfig {
 pub struct PreparedInstallConfig {
     tasks: Vec<(TaskTypeId, Txt)>,
     cfg: Vec<RawConfigValue>,
+    elevated: Vec<bool>,
 }
 impl PreparedInstallConfig {
     /// Task types and names in order they will execute.
     pub fn tasks(&self) -> &[(TaskTypeId, Txt)] {
         &self.tasks
+    }
+
+    /// Gets elevated process is required to install this config.
+    pub fn requires_elevation(&self) -> bool {
+        self.elevated.contains(&true)
     }
 }
 
@@ -366,11 +433,17 @@ impl PreparedInstallConfig {
 pub struct UninstallConfig {
     tasks: Vec<(TaskTypeId, Txt)>,
     cfg: Vec<RawConfigValue>,
+    elevated: Vec<bool>,
 }
 impl UninstallConfig {
     /// Task types and names in order they will execute.
     pub fn tasks(&self) -> &[(TaskTypeId, Txt)] {
         &self.tasks
+    }
+
+    /// Gets elevated process is required to uninstall this config.
+    pub fn requires_elevation(&self) -> bool {
+        self.elevated.contains(&true)
     }
 }
 
@@ -853,12 +926,12 @@ async fn prepare_install(config: InstallConfig, update: Option<UninstallConfig>)
         Ok(b) => b,
         Err(e) => return Err(SetupError::op_error(SetupTaskError::other(e), SetupErrorState::Canceled)),
     };
-    let hint_elevate: Vec<_> = config
+    let mut task_elevate: Vec<_> = config
         .cfg
         .iter()
         .map(|(t, c)| !is_elevated && (t.hint_install_elevates)(c))
         .collect();
-    if hint_elevate.contains(&true)
+    if task_elevate.contains(&true)
         && let Err(e) = SETUP.spawn_elevated_worker().await
     {
         return Err(SetupError::op_error(e, SetupErrorState::Canceled));
@@ -866,7 +939,7 @@ async fn prepare_install(config: InstallConfig, update: Option<UninstallConfig>)
 
     let mut prepared_cfg: Vec<RawConfigValue> = Vec::with_capacity(tasks_len);
     let mut error = None;
-    for (i, (id, (task_ty, cfg), mut _hint)) in itertools::izip!(&config.tasks, config.cfg, hint_elevate).enumerate() {
+    for (i, (id, (task_ty, cfg), run_elevated)) in itertools::izip!(&config.tasks, config.cfg, &mut task_elevate).enumerate() {
         let task_progress = var(Progress::indeterminate());
         // notify new task started
         let task_progress_s = task_progress.read_only();
@@ -917,7 +990,33 @@ async fn prepare_install(config: InstallConfig, update: Option<UninstallConfig>)
         }
 
         // run task
-        let r = (task_ty.prepare_install)(cfg, uninstall_data, task_progress.clone(), cancel.read_only(), is_elevated).await;
+        let r = loop {
+            if *run_elevated {
+                let cfg = (task_ty.ser_prepare_install)(cfg);
+                let r = SETUP
+                    .with_elevated_worker(|c| c.prepare_install(id.0.clone(), cfg, uninstall_data, &task_progress, &cancel))
+                    .await;
+                break match r {
+                    Ok(r) => r.await,
+                    Err(e) => Err(e),
+                };
+            } else {
+                let r = (task_ty.prepare_install)(
+                    &*cfg,
+                    uninstall_data.clone(),
+                    task_progress.clone(),
+                    cancel.read_only(),
+                    is_elevated,
+                )
+                .await;
+                if let Err(SetupTaskError::RetryElevated) = r {
+                    task_progress.set(Progress::indeterminate());
+                    *run_elevated = true;
+                    continue;
+                }
+                break r;
+            }
+        };
         task_progress.set(Progress::complete());
         match r {
             Ok(r) => prepared_cfg.push(r),
@@ -932,9 +1031,14 @@ async fn prepare_install(config: InstallConfig, update: Option<UninstallConfig>)
         }
     }
 
+    if is_elevated {
+        task_elevate.fill(true);
+    }
+
     let prepared_cfg = PreparedInstallConfig {
         tasks: config.tasks,
         cfg: prepared_cfg,
+        elevated: task_elevate,
     };
 
     if let Some(e) = error {
@@ -984,7 +1088,7 @@ async fn cancel_prepared(config: PreparedInstallConfig) -> Result<(), SetupError
 
     let mut errors = vec![];
 
-    for (i, (id, cfg)) in config.tasks.into_iter().zip(config.cfg).enumerate() {
+    for (i, (id, cfg, elevated)) in itertools::izip!(config.tasks, config.cfg, config.elevated).enumerate() {
         let task_progress = var(Progress::indeterminate());
         // notify new task started
         let task_progress_s = task_progress.read_only();
@@ -1012,8 +1116,26 @@ async fn cancel_prepared(config: PreparedInstallConfig) -> Result<(), SetupError
         let task_ty = SETUP_SV.read().task_type(&id.0);
         let error = match task_ty {
             Ok(task_ty) => {
-                let r = (task_ty.cancel_install)(cfg, task_progress.clone(), is_elevated).await;
-                r.err()
+                let mut elevate = !is_elevated && elevated;
+                loop {
+                    if elevate {
+                        let r = SETUP
+                            .with_elevated_worker(|c| c.cancel_prepared(id.0.clone(), cfg, &task_progress))
+                            .await;
+                        break r.err();
+                    } else {
+                        let r = (task_ty.cancel_install)(cfg.clone(), task_progress.clone(), is_elevated).await;
+                        if let Err(SetupTaskError::RetryElevated) = r
+                            && !is_elevated
+                        {
+                            task_progress.set(Progress::indeterminate());
+                            elevate = true;
+                            continue;
+                        } else {
+                            break r.err();
+                        }
+                    }
+                }
             }
             Err(e) => Some(e),
         };
@@ -1052,12 +1174,18 @@ async fn commit_install(config: PreparedInstallConfig) -> Result<UninstallConfig
     }
 
     let is_elevated = is_elevated().unwrap_or(false);
+    let mut elevated = config.elevated;
+    if !is_elevated && elevated.contains(&true) {
+        // in case the prepare_install did not just happened, so the user is still prompted
+        // before start.
+        let _ = SETUP.spawn_elevated_worker().await;
+    }
 
     let mut errors = vec![];
     let mut uninstall_cfg = vec![];
     let mut err_no_clean = vec![];
 
-    for (i, (id, cfg)) in config.tasks.iter().zip(config.cfg).enumerate() {
+    for (i, (id, cfg, elevated)) in itertools::izip!(&config.tasks, config.cfg, &mut elevated).enumerate() {
         let task_progress = var(Progress::indeterminate());
         // notify new task started
         let task_progress_s = task_progress.read_only();
@@ -1081,24 +1209,62 @@ async fn commit_install(config: PreparedInstallConfig) -> Result<UninstallConfig
         }));
 
         // run task
-        let task_ty = SETUP_SV.read().task_type(&id.0);
         let mut error = None;
-        match task_ty {
-            Ok(task_ty) => match (task_ty.install)(cfg, task_progress.clone(), is_elevated).await {
-                Ok(c) => {
-                    uninstall_cfg.push(c);
-                }
-                Err(e) => {
-                    error = Some(e.error);
-                    if let Some(d) = e.clean_data {
-                        uninstall_cfg.push(d);
-                    } else {
+        loop {
+            if !is_elevated && *elevated {
+                let r = SETUP.with_elevated_worker(|c| c.install(id.0.clone(), cfg, &task_progress)).await;
+                match r {
+                    Ok(r) => match r.await {
+                        Ok(c) => {
+                            uninstall_cfg.push(c);
+                        }
+                        Err(e) => {
+                            error = Some(e.error);
+                            if let Some(d) = e.clean_data {
+                                uninstall_cfg.push(d);
+                            } else {
+                                err_no_clean.push((i, id.0.clone(), id.1.clone()));
+                            }
+                        }
+                    },
+                    Err(e) => {
+                        error = Some(e);
                         err_no_clean.push((i, id.0.clone(), id.1.clone()));
                     }
                 }
-            },
-            Err(e) => error = Some(e),
-        };
+                break;
+            } else {
+                let task_ty = SETUP_SV.read().task_type(&id.0);
+                match task_ty {
+                    Ok(task_ty) => match (task_ty.install)(cfg.clone(), task_progress.clone(), is_elevated).await {
+                        Ok(c) => {
+                            uninstall_cfg.push(c);
+                            break;
+                        }
+                        Err(e) => {
+                            if let SetupTaskError::RetryElevated = &e.error
+                                && !is_elevated
+                            {
+                                task_progress.set(Progress::indeterminate());
+                                *elevated = true;
+                                continue;
+                            }
+                            error = Some(e.error);
+                            if let Some(d) = e.clean_data {
+                                uninstall_cfg.push(d);
+                            } else {
+                                err_no_clean.push((i, id.0.clone(), id.1.clone()));
+                            }
+                            break;
+                        }
+                    },
+                    Err(e) => {
+                        error = Some(e);
+                        break;
+                    }
+                }
+            }
+        }
 
         if let Some(e) = error {
             let e = ((i, id.0.clone(), id.1.clone()), e);
@@ -1122,7 +1288,11 @@ async fn commit_install(config: PreparedInstallConfig) -> Result<UninstallConfig
     let mut tasks = config.tasks;
     tasks.reverse();
     uninstall_cfg.reverse();
-    let data = UninstallConfig { tasks, cfg: uninstall_cfg };
+    let data = UninstallConfig {
+        tasks,
+        cfg: uninstall_cfg,
+        elevated,
+    };
 
     if errors.is_empty() {
         // ensure general status updates to complete
@@ -1212,19 +1382,9 @@ async fn uninstall(config: UninstallConfig) -> Result<(), SetupError> {
     };
 
     let is_elevated = is_elevated().unwrap_or(false);
-    let hint_elevate: Vec<_> = task_types
-        .iter()
-        .zip(&config.cfg)
-        .map(|(t, c)| !is_elevated && (t.hint_uninstall_elevates)(c))
-        .collect();
-    if hint_elevate.contains(&true)
-        && let Err(e) = SETUP.spawn_elevated_worker().await
-    {
-        return Err(SetupError::op_error(e, SetupErrorState::Canceled));
-    }
 
     let mut errors = vec![];
-    for (i, (id, cfg, task_ty, mut _hint)) in itertools::izip!(config.tasks, config.cfg, task_types, hint_elevate).enumerate() {
+    for (i, (id, cfg, task_ty, mut elevated)) in itertools::izip!(config.tasks, config.cfg, task_types, config.elevated).enumerate() {
         let task_progress = var(Progress::indeterminate());
         // notify new task started
         let task_progress_s = task_progress.read_only();
@@ -1248,7 +1408,29 @@ async fn uninstall(config: UninstallConfig) -> Result<(), SetupError> {
         }));
 
         // run task
-        if let Err(e) = (task_ty.uninstall)(cfg, task_progress.clone(), is_elevated).await {
+        let mut error = None;
+        loop {
+            if elevated && !is_elevated {
+                let r = SETUP.with_elevated_worker(|c| c.uninstall(id.0.clone(), cfg, &task_progress)).await;
+                match r {
+                    Ok(r) => error = r.await.err(),
+                    Err(e) => error = Some(SetupTaskError::other(e)),
+                }
+            } else {
+                let r = (task_ty.uninstall)(cfg.clone(), task_progress.clone(), is_elevated).await;
+                if let Err(e) = r {
+                    if let SetupTaskError::RetryElevated = &e
+                        && !is_elevated
+                    {
+                        elevated = true;
+                        continue;
+                    }
+                    error = Some(e);
+                }
+            }
+            break;
+        }
+        if let Some(e) = error {
             let e = ((i, id.0.clone(), id.1.clone()), e);
             // notify error
             status.modify(clmv!(e, |a| {
@@ -1293,23 +1475,28 @@ async fn validate_uninstall(config: UninstallConfig) -> Result<UninstallConfig, 
         return Err(SetupError::corrupted_op_config("UninstallConfig"));
     }
 
-    let UninstallConfig { tasks, mut cfg } = config;
-
-    let mut task_types = Vec::with_capacity(tasks.len());
-    for (id, _) in &tasks {
-        task_types.push(SETUP_SV.read().task_type(id));
-    }
+    let UninstallConfig {
+        tasks,
+        mut cfg,
+        mut elevated,
+    } = config;
 
     let is_elevated = match is_elevated() {
         Ok(b) => b,
         Err(e) => return Err(SetupError::op_error(SetupTaskError::other(e), SetupErrorState::Canceled)),
     };
+    if !is_elevated
+        && elevated.contains(&true)
+        && let Err(e) = SETUP.spawn_elevated_worker().await
+    {
+        return Err(SetupError::op_error(e, SetupErrorState::Canceled));
+    }
 
     let empty_cfg = RawConfigValue::serialize(()).unwrap();
 
     let mut errors = vec![];
 
-    for (i, ((id, task_ty), cfg)) in tasks.iter().zip(task_types).zip(cfg.iter_mut()).enumerate() {
+    for (i, (id, cfg, elevated)) in itertools::izip!(&tasks, &mut cfg, &mut elevated).enumerate() {
         let task_progress = var(Progress::indeterminate());
         // notify new task started
         let task_progress_s = task_progress.read_only();
@@ -1333,25 +1520,52 @@ async fn validate_uninstall(config: UninstallConfig) -> Result<UninstallConfig, 
         }));
 
         // run task
-        let error = match task_ty {
-            Ok(task_ty) => {
-                match (task_ty.validate_uninstall)(
-                    std::mem::replace(cfg, empty_cfg.clone()),
-                    task_progress.clone(),
-                    cancel.clone(),
-                    is_elevated,
-                )
-                .await
-                {
-                    Ok(c) => {
-                        *cfg = c;
-                        None
-                    }
-                    Err(e) => Some(e),
+        let mut error = None;
+        loop {
+            if *elevated && !is_elevated {
+                let r = SETUP
+                    .with_elevated_worker(|c| {
+                        c.validate_uninstall(id.0.clone(), std::mem::replace(cfg, empty_cfg.clone()), &task_progress, &cancel)
+                    })
+                    .await;
+                match r {
+                    Ok(r) => match r.await {
+                        Ok(c) => {
+                            *cfg = c;
+                        }
+                        Err(e) => {
+                            error = Some(e);
+                        }
+                    },
+                    Err(e) => error = Some(e),
                 }
+                break;
+            } else {
+                let task_ty = SETUP_SV.read().task_type(&id.0);
+                match task_ty {
+                    Ok(task_ty) => {
+                        match (task_ty.validate_uninstall)(cfg.clone(), task_progress.clone(), cancel.clone(), is_elevated).await {
+                            Ok(c) => {
+                                *cfg = c;
+                            }
+                            Err(e) => {
+                                if let SetupTaskError::RetryElevated = &e
+                                    && !is_elevated
+                                {
+                                    *elevated = true;
+                                    continue;
+                                }
+                                error = Some(e);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        error = Some(e);
+                    }
+                };
+                break;
             }
-            Err(e) => Some(e),
-        };
+        }
 
         if let Some(e) = error {
             let e = ((i, id.0.clone(), id.1.clone()), e);
@@ -1384,7 +1598,7 @@ async fn validate_uninstall(config: UninstallConfig) -> Result<UninstallConfig, 
                 s.task_progress = VarEq(const_var(Progress::complete()));
             }
         }));
-        Ok(UninstallConfig { tasks, cfg })
+        Ok(UninstallConfig { tasks, cfg, elevated })
     } else {
         Err(SetupError::task_errors(errors, SetupErrorState::Canceled))
     }

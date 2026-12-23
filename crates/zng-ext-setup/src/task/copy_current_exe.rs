@@ -66,10 +66,6 @@ impl SetupTask for CopyCurrentExe {
         Ok(())
     }
 
-    fn hint_uninstall_elevates(args: &Self::Install) -> bool {
-        super::hint_path_requires_elevation(&args.destination_exe).unwrap_or(false)
-    }
-
     async fn validate_uninstall(args: super::ValidateUninstallArgs<Self>) -> Result<Self::Install, SetupTaskError> {
         Ok(args.data)
     }

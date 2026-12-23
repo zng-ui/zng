@@ -4,6 +4,8 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+* Implement automatic elevated worker in `SETUP`.
+    - When tasks need administrator rights the user is prompted and those tasks run elevated.
 * Refactor `Worker` API into builder and spawned instance.
     - **Breaking** Removed all `Worker::start*` functions.
     - Moved worker process management methods to new `WorkerClient`.

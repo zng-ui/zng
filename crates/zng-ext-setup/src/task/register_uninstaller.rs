@@ -297,10 +297,6 @@ impl super::SetupTask for RegisterUninstaller {
         Ok(data)
     }
 
-    fn hint_uninstall_elevates(args: &Self::Install) -> bool {
-        args.all_users
-    }
-
     async fn cancel_install(_: super::CancelInstallArgs<Self>) -> Result<(), SetupTaskError> {
         Ok(())
     }

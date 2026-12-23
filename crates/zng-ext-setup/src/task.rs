@@ -25,7 +25,7 @@ pub use register_file_types::{RegisterFileTypes, RegisterFileTypesConfig};
 
 use zng_task::Progress;
 use zng_txt::Txt;
-use zng_var::{Var, impl_from_and_into_var};
+use zng_var::{AnyVarValue, Var, impl_from_and_into_var};
 
 use std::{any::Any, borrow::Cow, error::Error, fmt, io, ops, path::PathBuf, pin::Pin, sync::Arc};
 
@@ -80,7 +80,7 @@ impl fmt::Display for TaskTypeId {
 /// # Uninstall Steps
 ///
 /// 1 - [`SetupTask::Install`] data is deserialized from the install log.
-/// 2 - [`SetupTask::hint_uninstall_elevates`] is called.
+/// 2 - If any step was installed elevated prompts the user for administrator rights.
 /// 3 - [`SetupTask::validate_uninstall`] is called.
 /// 4 - If did not cancel, [`SetupTask::uninstall`] is called.
 ///
@@ -163,15 +163,6 @@ pub trait SetupTask: Sized {
     /// [`prepare_install`]: Self::prepare_install
     /// [`install`]: Self::install
     fn cancel_install(args: CancelInstallArgs<Self>) -> impl Future<Output = Result<(), SetupTaskError>> + Send + 'static;
-
-    /// Gets if `validate_uninstall` or `uninstall` will likely fail with [`SetupTaskError::RetryElevated`] for the given args if not run elevated.
-    ///
-    /// This causes `SETUP` to spawn the elevated worker immediately, improving the user experience as the dialog shows
-    /// as soon as they click uninstall.
-    fn hint_uninstall_elevates(args: &Self::Install) -> bool {
-        let _ = args;
-        false
-    }
 
     /// Validate the install state for uninstall.
     ///
@@ -460,11 +451,13 @@ pub(crate) struct SetupTaskType {
 
     pub hint_install_elevates: fn(&dyn Any) -> bool,
     pub prepare_install:
-        fn(Box<dyn Any + Send>, Option<RawConfigValue>, Var<Progress>, Var<bool>, bool) -> BoxFutResult<RawConfigValue, SetupTaskError>,
+        fn(&dyn AnyVarValue, Option<RawConfigValue>, Var<Progress>, Var<bool>, bool) -> BoxFutResult<RawConfigValue, SetupTaskError>,
+    pub ser_prepare_install: fn(Box<dyn AnyVarValue>) -> RawConfigValue,
+    pub prepare_install_elevated:
+        fn(RawConfigValue, Option<RawConfigValue>, Var<Progress>, Var<bool>) -> BoxFutResult<RawConfigValue, SetupTaskError>,
     pub install: fn(RawConfigValue, Var<Progress>, bool) -> BoxFutResult<RawConfigValue, InstallTaskError<RawConfigValue>>,
     pub cancel_install: fn(RawConfigValue, Var<Progress>, bool) -> BoxFutResult<(), SetupTaskError>,
 
-    pub hint_uninstall_elevates: fn(&RawConfigValue) -> bool,
     pub validate_uninstall: fn(RawConfigValue, Var<Progress>, Var<bool>, bool) -> BoxFutResult<RawConfigValue, SetupTaskError>,
     pub uninstall: fn(RawConfigValue, Var<Progress>, bool) -> BoxFutResult<(), SetupTaskError>,
 }
@@ -475,9 +468,10 @@ impl SetupTaskType {
             task_type_id: T::task_type_id,
             hint_install_elevates: Self::raw_hint_install_elevates::<T>,
             prepare_install: Self::raw_prepare_install::<T>,
+            ser_prepare_install: Self::ser_prepare_install::<T>,
+            prepare_install_elevated: Self::raw_prepare_install_elevated::<T>,
             install: Self::raw_install::<T>,
             cancel_install: Self::raw_cancel_install::<T>,
-            hint_uninstall_elevates: Self::raw_hint_uninstall_elevates::<T>,
             validate_uninstall: Self::raw_validate_uninstall::<T>,
             uninstall: Self::raw_uninstall::<T>,
         }
@@ -486,15 +480,16 @@ impl SetupTaskType {
         T::hint_install_elevates(args.downcast_ref().unwrap())
     }
     fn raw_prepare_install<T: SetupTask>(
-        config: Box<dyn Any + Send>,
+        config: &dyn AnyVarValue,
         update: Option<RawConfigValue>,
         progress: Var<Progress>,
         cancel: Var<bool>,
         is_elevated: bool,
     ) -> BoxFutResult<RawConfigValue, SetupTaskError> {
+        let config = config.downcast_ref::<T::InstallConfig>().unwrap().clone();
         Box::pin(async move {
             let args = PrepareInstallArgs {
-                config: *config.downcast().unwrap(),
+                config,
                 update: match update {
                     Some(d) => value_de(d)?,
                     None => None,
@@ -502,6 +497,32 @@ impl SetupTaskType {
                 progress,
                 cancel,
                 is_elevated,
+            };
+            let r = T::prepare_install(args).await?;
+            Ok(RawConfigValue::serialize(r).unwrap())
+        })
+    }
+    fn ser_prepare_install<T: SetupTask>(config: Box<dyn AnyVarValue>) -> RawConfigValue {
+        let any: Box<dyn Any> = config;
+        let cfg = any.downcast::<T::InstallConfig>().unwrap();
+        RawConfigValue::serialize(cfg).unwrap()
+    }
+    fn raw_prepare_install_elevated<T: SetupTask>(
+        config: RawConfigValue,
+        update: Option<RawConfigValue>,
+        progress: Var<Progress>,
+        cancel: Var<bool>,
+    ) -> BoxFutResult<RawConfigValue, SetupTaskError> {
+        Box::pin(async move {
+            let args = PrepareInstallArgs {
+                config: value_de(config)?,
+                update: match update {
+                    Some(d) => value_de(d)?,
+                    None => None,
+                },
+                progress,
+                cancel,
+                is_elevated: true,
             };
             let r = T::prepare_install(args).await?;
             Ok(RawConfigValue::serialize(r).unwrap())
@@ -549,12 +570,6 @@ impl SetupTaskType {
             };
             T::cancel_install(args).await
         })
-    }
-    fn raw_hint_uninstall_elevates<T: SetupTask>(args: &RawConfigValue) -> bool {
-        match args.clone().deserialize() {
-            Ok(a) => T::hint_uninstall_elevates(&a),
-            Err(_) => false,
-        }
     }
     fn raw_validate_uninstall<T: SetupTask>(
         data: RawConfigValue,

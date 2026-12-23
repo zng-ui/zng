@@ -193,10 +193,6 @@ impl super::SetupTask for RegisterFileTypes {
         Ok(())
     }
 
-    fn hint_uninstall_elevates(args: &Self::Install) -> bool {
-        args.all_users
-    }
-
     async fn validate_uninstall(args: super::ValidateUninstallArgs<Self>) -> Result<Self::Install, SetupTaskError> {
         Ok(args.data)
     }

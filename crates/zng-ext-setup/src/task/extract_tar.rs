@@ -406,10 +406,6 @@ impl super::SetupTask for ExtractTar {
         Ok(())
     }
 
-    fn hint_uninstall_elevates(args: &Self::Install) -> bool {
-        super::hint_path_requires_elevation(&args.target_dir).unwrap_or(false)
-    }
-
     async fn validate_uninstall(args: super::ValidateUninstallArgs<Self>) -> Result<Self::Install, SetupTaskError> {
         zng_task::wait(move || Self::validate_uninstall_blocking(args)).await
     }
