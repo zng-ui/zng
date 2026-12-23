@@ -8,6 +8,8 @@ All notable changes to this project are documented in this file.
     - **Breaking** Removed all `Worker::start*` functions.
     - Moved worker process management methods to new `WorkerClient`.
     - Refactored `Worker` into builder.
+    - **Breaking** Replace `run_worker` with `WorkerServer`.
+    - Can now run headless app on the worker process.
 * Refactor `SETUP` API to support running steps in elevated worker.
     - **Breaking** `SetupTask::InstallConfig` now also needs to be serializable.
     - **Breaking** `ExtractTarConfig` now only supports TAR files and SFX entries.
