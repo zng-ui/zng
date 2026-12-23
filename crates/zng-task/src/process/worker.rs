@@ -32,27 +32,39 @@
 //! # }
 //!
 //! mod task1 {
-//! # use super::zng;
-//!     use zng::{task::process::worker, env};
+//!     # use super::zng;
+//!     use zng::{env, task::process::worker};
 //!
 //!     const NAME: &str = "zng::example::task1";
 //!
 //!     env::on_process_start!(|args| {
 //!         // give tracing handlers a chance to observe the worker-process
-//!         if args.yield_count == 0 { return args.yield_once(); }
-//          // run the worker server
-//!         worker::run_worker(NAME, work);
+//!         if args.yield_count == 0 {
+//!             return args.yield_once();
+//!         }
+//!         // run the worker server
+//!         if let Some(w) = worker::WorkerServer::connect(NAME) {
+//!             w.run(work)
+//!         }
 //!     });
 //!     async fn work(args: worker::RequestArgs<Request>) -> Response {
-//!         let rsp = format!("received 'task1' request `{:?}` in worker-process #{}", &args.request.data, std::process::id());
+//!         let rsp = format!(
+//!             "received 'task1' request `{:?}` in worker-process #{}",
+//!             &args.request.data,
+//!             std::process::id()
+//!         );
 //!         Response { data: rsp }
 //!     }
-//!     
-//!     #[derive(Debug, serde::Serialize, serde::Deserialize)]
-//!     pub struct Request { pub data: String }
 //!
 //!     #[derive(Debug, serde::Serialize, serde::Deserialize)]
-//!     pub struct Response { pub data: String }
+//!     pub struct Request {
+//!         pub data: String,
+//!     }
+//!
+//!     #[derive(Debug, serde::Serialize, serde::Deserialize)]
+//!     pub struct Response {
+//!         pub data: String,
+//!     }
 //!
 //!     // called in app-process
 //!     pub async fn start() -> worker::WorkerClient<Request, Response> {
@@ -65,7 +77,12 @@
 //!     println!("app-process #{} starting a worker", std::process::id());
 //!     let mut worker = task1::start().await;
 //!     // request a task run and await it.
-//!     match worker.run(task1::Request { data: "request".to_owned() }).await {
+//!     match worker
+//!         .run(task1::Request {
+//!             data: "request".to_owned(),
+//!         })
+//!         .await
+//!     {
 //!         Ok(task1::Response { data }) => println!("ok. {data}"),
 //!         Err(e) => eprintln!("error: {e}"),
 //!     }
@@ -218,10 +235,10 @@ impl Worker {
 
     /// Spawn a worker process using the worker configuration and `worker_name`.
     ///
-    /// Note that the worker process must call [`run_worker`] at startup, with the same `worker_name`.
+    /// Note that the worker process must call [`WorkerServer::connect`] at startup, with the same `worker_name`.
     /// You can use [`zng_env::on_process_start!`] to inject startup code that runs as worker.
     pub async fn spawn<I: IpcValue, O: IpcValue>(&self, worker_name: impl Into<Txt>) -> io::Result<WorkerClient<I, O>> {
-        WorkerClient::start_impl(self, worker_name.into()).await
+        WorkerClient::spawn_impl(self, worker_name.into()).await
     }
 
     /// Spawn a worker process, run a single task and shutdown.
@@ -326,7 +343,7 @@ impl WorkerProcess {
 }
 
 impl<I: IpcValue, O: IpcValue> WorkerClient<I, O> {
-    async fn start_impl(p: &Worker, worker_name: Txt) -> std::io::Result<Self> {
+    async fn spawn_impl(p: &Worker, worker_name: Txt) -> std::io::Result<Self> {
         let exe = dunce::canonicalize(&p.program)?;
 
         let elevate = p.elevate;
@@ -785,22 +802,29 @@ impl<I: IpcValue, O: IpcValue> Drop for WorkerClient<I, O> {
     }
 }
 
-/// If the process was started by a [`Worker`] runs the worker loop and never returns. If
-/// not started as worker does nothing.
-///
-/// The `handler` is called for each work request.
-pub fn run_worker<I, O, F>(worker_name: impl Into<Txt>, handler: impl Fn(RequestArgs<I>) -> F + Send + Sync + 'static)
-where
-    I: IpcValue,
-    O: IpcValue,
-    F: Future<Output = O> + Send + 'static,
-{
-    let name = worker_name.into();
-    if let Some((request_channel, response_channel, elevated)) = run_worker_server(&name, false) {
+/// Run [`Worker`] requests on the worker process.
+pub struct WorkerServer<I: IpcValue, O: IpcValue> {
+    request_receiver: IpcReceiver<Request<I>>,
+    response_sender: Option<IpcSender<Response<O>>>,
+}
+impl<I: IpcValue, O: IpcValue> WorkerServer<I, O> {
+    /// If the current process is a worker process connect with the client channels.
+    ///
+    /// # Panics
+    ///
+    /// Panics if is worker process and connection fails.
+    ///
+    /// Server instance panics on drop if `run` or `run_request` are not called.
+    pub fn connect(worker_name: impl AsRef<str>) -> Option<Self> {
+        Self::connect_impl(worker_name.as_ref())
+    }
+    fn connect_impl(worker_name: &str) -> Option<Self> {
+        let (request_channel, response_channel, elevated) = worker_server_connection(worker_name, false)?;
+
         // SAFETY: the process is just initing
         unsafe { std::env::set_var("RUST_BACKTRACE", "full") };
 
-        zng_env::init_process_name(zng_txt::formatx!("worker-process ({name}, {})", std::process::id()));
+        zng_env::init_process_name(zng_txt::formatx!("worker-process ({worker_name}, {})", std::process::id()));
 
         cfg_select! {
             target_os = "macos" => {
@@ -817,27 +841,45 @@ where
                     recv = IpcReceiver::connect(request_channel);
                     sender = IpcSender::connect(response_channel);
                 }
-                let mut request_receiver = recv.unwrap_or_else(|e| panic!("failed to connect to '{name}' init channel, {e}"));
-                let mut response_sender = sender.unwrap_or_else(|e| panic!("failed to connect to '{name}' init channel, {e}"));
+                let request_receiver = recv.unwrap_or_else(|e| panic!("failed to connect to '{worker_name}' init channel, {e}"));
+                let response_sender = sender.unwrap_or_else(|e| panic!("failed to connect to '{worker_name}' init channel, {e}"));
             }
             _ => {
                 let _ = elevated;
-                let mut request_receiver =
-                    IpcReceiver::connect(request_channel).unwrap_or_else(|e| panic!("failed to connect to '{name}' init channel, {e}"));
-                let mut response_sender =
-                    IpcSender::connect(response_channel).unwrap_or_else(|e| panic!("failed to connect to '{name}' init channel, {e}"));
+                let request_receiver =
+                    IpcReceiver::connect(request_channel).unwrap_or_else(|e| panic!("failed to connect to '{worker_name}' init channel, {e}"));
+                let response_sender =
+                    IpcSender::connect(response_channel).unwrap_or_else(|e| panic!("failed to connect to '{worker_name}' init channel, {e}"));
             }
         }
 
-        let handler = Arc::new(handler);
+        Some(Self {
+            request_receiver,
+            response_sender: Some(response_sender),
+        })
+    }
 
+    /// Run the server loop until shutdown is requested by the client.
+    ///
+    /// The `on_request` handler is called blocking for each request, it must quickly return a future that fulfills the request.
+    /// The future runs in a [`spawn`] thread.
+    ///
+    /// [`spawn`]: crate::spawn
+    pub fn run<F>(mut self, mut on_request: impl FnMut(RequestArgs<I>) -> F) -> !
+    where
+        F: Future<Output = O> + Send + 'static,
+    {
+        let mut response_sender = self.response_sender.take().unwrap();
         loop {
-            match request_receiver.recv_blocking() {
+            match self.request_receiver.recv_blocking() {
                 Ok(request) => match request {
-                    Request::Run(id, r) => crate::spawn(async_clmv!(handler, mut response_sender, {
-                        let output = handler(RequestArgs { request: r }).await;
-                        let _ = response_sender.send_blocking(Response::Out(id, output));
-                    })),
+                    Request::Run(id, r) => {
+                        let task = on_request(RequestArgs { request: r });
+                        crate::spawn(async_clmv!(mut response_sender, {
+                            let output = task.await;
+                            let _ = response_sender.send_blocking(Response::Out(id, output));
+                        }));
+                    }
                     Request::SetElevatedEnv(vars) => {
                         for (key, value) in vars {
                             // SAFETY: SetElevatedEnv is called before any task runs
@@ -862,11 +904,73 @@ where
             }
         }
 
-        zng_env::exit(0);
+        zng_env::exit(0)
+    }
+
+    /// Awaits until a request is received, calls `on_request`, spawns the request task.
+    ///
+    /// Returns `Continue` after each task spawns or `Break` after shutdown request.
+    ///
+    /// This method is designed poll in an specific context, such as a `HeadlessApp::run_task`. After receiving `Break`
+    /// you **must** shutdown the headless app or other context and exit the process.
+    pub async fn run_request<F>(&mut self, on_request: impl FnOnce(RequestArgs<I>) -> F) -> std::ops::ControlFlow<()>
+    where
+        F: Future<Output = O> + Send + 'static,
+    {
+        match self.request_receiver.recv().await {
+            Ok(request) => {
+                let response_sender = match self.response_sender.as_mut() {
+                    Some(s) => s,
+                    None => return std::ops::ControlFlow::Break(()),
+                };
+                match request {
+                    Request::Run(id, r) => {
+                        let task = on_request(RequestArgs { request: r });
+                        crate::spawn(async_clmv!(mut response_sender, {
+                            let output = task.await;
+                            let _ = response_sender.send_blocking(Response::Out(id, output));
+                        }));
+                        std::ops::ControlFlow::Continue(())
+                    }
+                    Request::SetElevatedEnv(vars) => {
+                        for (key, value) in vars {
+                            // SAFETY: SetElevatedEnv is called before any task runs
+                            unsafe {
+                                std::env::set_var(key, value);
+                            }
+                        }
+                        let _ = self.response_sender.as_mut().unwrap().send_blocking(Response::SetElevatedEnv);
+                        std::ops::ControlFlow::Continue(())
+                    }
+                    Request::Shutdown => {
+                        self.response_sender = None;
+                        std::ops::ControlFlow::Break(())
+                    }
+                }
+            }
+            Err(e) => match e {
+                ChannelError::Disconnected { cause } => {
+                    match cause {
+                        Some(e) => tracing::error!("exit worker, disconnected, {e}"),
+                        None => tracing::debug!("exit worker, disconnected"),
+                    }
+                    self.response_sender = None;
+                    std::ops::ControlFlow::Break(())
+                }
+                ChannelError::Timeout => unreachable!(),
+            },
+        }
+    }
+}
+impl<I: IpcValue, O: IpcValue> Drop for WorkerServer<I, O> {
+    fn drop(&mut self) {
+        if self.response_sender.is_some() {
+            panic!("worker server did not shutdown")
+        }
     }
 }
 
-fn run_worker_server(worker_name: &str, elevated: bool) -> Option<(String, String, bool)> {
+fn worker_server_connection(worker_name: &str, elevated: bool) -> Option<(String, String, bool)> {
     if let Ok(w_name) = std::env::var(WORKER_NAME)
         && let Ok(version) = std::env::var(WORKER_VERSION)
         && let Ok(server_name) = std::env::var(WORKER_SERVER)
@@ -890,13 +994,13 @@ fn run_worker_server(worker_name: &str, elevated: bool) -> Option<(String, Strin
         if let Ok(true) = super::is_elevated()
             && let Ok(true) = windows_impl::take_init_vars()
         {
-            return run_worker_server(worker_name, true);
+            return worker_server_connection(worker_name, true);
         }
         #[cfg(target_os = "linux")]
         if let Ok(true) = (super::is_elevated())
             && let Ok(true) = (linux_impl::take_init_vars())
         {
-            return run_worker_server(worker_name, true);
+            return worker_server_connection(worker_name, true);
         }
         #[cfg(target_os = "macos")]
         if let Ok(true) = super::is_elevated()
@@ -906,14 +1010,14 @@ fn run_worker_server(worker_name: &str, elevated: bool) -> Option<(String, Strin
             unsafe {
                 std::env::set_var(WORKER_SERVER, "-zng-worker-");
             }
-            return run_worker_server(worker_name, true);
+            return worker_server_connection(worker_name, true);
         }
 
         None
     }
 }
 
-/// Arguments for [`run_worker`].
+/// Arguments for [`WorkerServer`].
 #[non_exhaustive]
 pub struct RequestArgs<I: IpcValue> {
     /// The task request data.
