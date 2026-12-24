@@ -4,6 +4,8 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+* Fix unsound casting helpers in `IpcBytesMut`.
+    - **Breaking** `cast_reduce_in_place` and `cast_reduce_in_place_dyn` now restrict `T1: bytemuck::NoUninit`.
 * Implement automatic elevated worker in `SETUP`.
     - When tasks need administrator rights the user is prompted and those tasks run elevated.
 * Refactor `Worker` API into builder and spawned instance.

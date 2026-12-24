@@ -3,7 +3,6 @@
 use std::{
     fmt,
     io::{self, Write as _},
-    mem::MaybeUninit,
     ops,
     path::PathBuf,
     pin::Pin,
@@ -383,7 +382,7 @@ impl IpcBytesMut {
     ///
     /// Reuses the same allocation for the new data, replacing in place. Truncates the final buffer to the new length.
     ///
-    /// Note that no memory is released by this call as truncated is lazy and applied on finish.
+    /// Note that no memory is released by this call as truncation is lazy and applied on finish.
     ///
     /// # Panics
     ///
@@ -403,16 +402,15 @@ impl IpcBytesMut {
         let mut write = 0usize;
         let mut read = 0usize;
 
-        // SAFETY: pointers stay inside slice, in_chunk and out_chunk copy never overlaps with slice.
+        // SAFETY: pointers stay inside slice, in_chunk and out_chunk read/write never overlaps with slice.
         unsafe {
             while read < len {
-                let mut in_chunk = MaybeUninit::<[u8; L0]>::uninit();
-                std::ptr::copy_nonoverlapping(ptr.add(read), (*in_chunk.as_mut_ptr()).as_mut_ptr(), L0);
+                let in_chunk = ptr.add(read).cast::<[u8; L0]>().read();
                 read += L0;
 
-                let out_chunk = reduce(in_chunk.assume_init());
+                let out_chunk = reduce(in_chunk);
 
-                std::ptr::copy_nonoverlapping(out_chunk.as_ptr(), ptr.add(write), L1);
+                ptr.add(write).cast::<[u8; L1]>().write(out_chunk);
                 write += L1;
             }
         }
@@ -424,13 +422,13 @@ impl IpcBytesMut {
     ///
     /// Reuses the same allocation for the new data, replacing in place. Truncates the final buffer to the new length.
     ///
-    /// Note that no memory is released by this call as truncated is lazy and applied on finish.
+    /// Note that no memory is released by this call as truncation is lazy and applied on finish.
     ///
     /// # Panics
     ///
     /// Panics if `out_chunk_buf.len() > in_chunk_len` or if bytes length is not multiple of `in_chunk_len`.
     pub fn reduce_in_place_dyn(&mut self, in_chunk_len: usize, out_chunk_buf: &mut [u8], mut reduce: impl FnMut(&[u8], &mut [u8])) {
-        assert!(out_chunk_buf.len() < in_chunk_len);
+        assert!(out_chunk_buf.len() <= in_chunk_len);
 
         let self_ = &mut self[..];
 
@@ -462,45 +460,46 @@ impl IpcBytesMut {
     ///
     /// Reuses the same allocation for the new data, replacing in place. Truncates the final buffer to the new length.
     ///
-    /// Note that no memory is released by this call as truncated is lazy and applied on finish.
+    /// Note that no memory is released by this call as truncation is lazy and applied on finish.
     ///
     /// # Panics
     ///
-    /// Panics if `size_of::<T1>() * L1 > size_of::<T0>() * L0` or if bytes length is not multiple of `size_of::<T0>() * L0`.
+    /// Panics if input or output chunk byte size overflows.
+    ///
+    /// Panics if input chunk size is zero.
+    ///
+    /// Panics if output chunk size is larger than input chunk.
+    ///
+    /// Panics if length is not multiple of `size_of::<T0>() * L0`.
     pub fn cast_reduce_in_place<T0, const L0: usize, T1, const L1: usize>(&mut self, mut reduce: impl FnMut([T0; L0]) -> [T1; L1])
     where
         T0: bytemuck::AnyBitPattern,
+        T1: bytemuck::NoUninit,
     {
-        let l0 = std::mem::size_of::<T0>() * L0;
-        let l1 = std::mem::size_of::<T1>() * L1;
-        assert!(l1 <= l0);
+        let l0 = std::mem::size_of::<T0>().checked_mul(L0).expect("input chunk byte size overflow");
+        let l1 = std::mem::size_of::<T1>().checked_mul(L1).expect("output chunk byte size overflow");
 
-        let self_ = &mut self[..];
+        assert!(l0 > 0, "input chunk size must be non-zero");
+        assert!(l1 <= l0, "output chunk cannot be larger than input chunk");
 
-        let len = self_.len();
+        let buf = &mut self[..];
+        let len = buf.len();
         if len == 0 {
             return;
         }
         assert!(len.is_multiple_of(l0), "length must be multiple of size_of::<T0>() * L0");
 
-        let ptr = self_.as_mut_ptr();
-        let mut write = 0usize;
-        let mut read = 0usize;
+        let mut write = 0;
+        for read in (0..len).step_by(l0) {
+            // SAFETY:
+            // - `read..read + l0` is within bounds of `buf`.
+            // - `T0: AnyBitPattern` so `read_unaligned` is valid.
+            let in_chunk = unsafe { buf.as_ptr().add(read).cast::<[T0; L0]>().read_unaligned() };
 
-        // SAFETY:
-        // Pointers stay inside slice, in_chunk and out_chunk copy never overlaps with slice.
-        // Reading [T0; L0] from raw bytes is safe because T0: AnyBitPattern
-        unsafe {
-            while read < len {
-                let mut in_chunk = MaybeUninit::<[T0; L0]>::uninit();
-                std::ptr::copy_nonoverlapping(ptr.add(read), (*in_chunk.as_mut_ptr()).as_mut_ptr() as _, l0);
-                read += l0;
-
-                let out_chunk = reduce(in_chunk.assume_init());
-
-                std::ptr::copy_nonoverlapping(out_chunk.as_ptr() as _, ptr.add(write), l1);
-                write += l1;
-            }
+            let out_chunk = reduce(in_chunk);
+            let out_bytes: &[u8] = bytemuck::cast_slice(&out_chunk[..]);
+            buf[write..write + l1].copy_from_slice(out_bytes);
+            write += l1;
         }
 
         self.truncate(write);
@@ -511,12 +510,19 @@ impl IpcBytesMut {
     ///
     /// Reuses the same allocation for the new data, replacing in place. Truncates the final buffer to the new length.
     ///
-    /// Note that no memory is released by this call as truncated is lazy and applied on finish.
+    /// Note that no memory is released by this call as truncation is lazy and applied on finish.
     ///
     /// # Panics
     ///
-    /// Panics if `size_of::<T1>() * out_chunk_buf.len() > size_of::<T0>() * in_chunk_len` or if bytes
-    /// length is not multiple of `size_of::<T0>() * in_chunk_len`.
+    /// Panics if input chunk byte size overflows.
+    ///
+    /// Panics if input chunk size is zero.
+    ///
+    /// Panics if output chunk size is larger than input chunk.
+    ///
+    /// Panics if length is not multiple of `size_of::<T0>() * in_chunk_len`.
+    ///
+    /// Panics if `out_chunk_buf` is not [aligned for casting](https://docs.rs/bytemuck/1.25.2/bytemuck/fn.try_cast_slice.html).
     pub fn cast_reduce_in_place_dyn<T0, T1>(
         &mut self,
         in_chunk_len: usize,
@@ -524,36 +530,31 @@ impl IpcBytesMut {
         mut reduce: impl FnMut(&[T0], &mut [T1]),
     ) where
         T0: bytemuck::AnyBitPattern,
+        T1: bytemuck::NoUninit,
     {
-        let l0 = std::mem::size_of::<T0>() * in_chunk_len;
+        let l0 = std::mem::size_of::<T0>()
+            .checked_mul(in_chunk_len)
+            .expect("input chunk byte size overflow");
         let l1 = std::mem::size_of_val(out_chunk_buf);
 
-        assert!(l1 <= l0);
+        assert!(l0 > 0, "input chunk size must be non-zero");
+        assert!(l1 <= l0, "output chunk cannot be larger than input chunk");
 
-        let self_ = &mut self[..];
-
-        let len = self_.len();
+        let buf = &mut self[..];
+        let len = buf.len();
         if len == 0 {
             return;
         }
         assert!(len.is_multiple_of(l0), "length must be multiple of size_of::<T0>() * in_chunk_len");
 
-        let ptr = self_.as_mut_ptr();
-        let mut write = 0usize;
-        let mut read = 0usize;
+        let mut write = 0;
+        for read in (0..len).step_by(l0) {
+            let in_slice: &[T0] = bytemuck::cast_slice(&buf[read..read + l0]);
+            reduce(in_slice, out_chunk_buf);
 
-        // SAFETY: pointers stay inside slice, in_chunk and out_chunk copy never overlaps with slice.
-        unsafe {
-            while read < len {
-                reduce(
-                    bytemuck::cast_slice(std::slice::from_raw_parts(ptr.add(read), l0)),
-                    &mut *out_chunk_buf,
-                );
-                read += l0;
-
-                std::ptr::copy_nonoverlapping(out_chunk_buf.as_ptr() as _, ptr.add(write), l1);
-                write += l1;
-            }
+            let out_bytes: &[u8] = bytemuck::cast_slice(out_chunk_buf);
+            buf[write..write + l1].copy_from_slice(out_bytes);
+            write += l1;
         }
 
         self.truncate(write);
@@ -565,58 +566,35 @@ impl IpcBytesMut {
     ///
     /// # Panics
     ///
-    /// Panics if length is not multiple of `L`.
+    /// Panics if `L > 0` and length is not multiple of `L`.
     pub fn reverse_chunks<const L: usize>(&mut self) {
         let self_ = &mut self[..];
-
-        let len = self_.len();
-
-        if len == 0 || L == 0 {
+        if self_.is_empty() || L == 0 {
             return;
         }
-
-        if L == 1 {
-            return self_.reverse();
-        }
-
-        assert!(len.is_multiple_of(L), "length must be multiple of L");
-
-        // SAFETY: already verified is multiple and already handled L=0
-        unsafe { self_.as_chunks_unchecked_mut::<L>() }.reverse();
+        let (chunks, remainder) = self_.as_chunks_mut::<L>();
+        assert!(remainder.is_empty(), "length must be multiple of L");
+        chunks.reverse();
     }
 
     /// Reverses the order of chunks in the slice, in place.
     ///
     /// # Panics
     ///
-    /// Panics if length is not multiple of `chunk_len`.
+    /// Panics if `chunk_len > 0` and length is not multiple of `chunk_len`.
     pub fn reverse_chunks_dyn(&mut self, chunk_len: usize) {
         let self_ = &mut self[..];
-
-        let len = self_.len();
-
-        if len == 0 || chunk_len == 0 {
+        if self_.is_empty() || chunk_len == 0 {
             return;
         }
-
         if chunk_len == 1 {
             return self_.reverse();
         }
+        assert!(self_.len().is_multiple_of(chunk_len), "length must be multiple of chunk_len");
 
-        assert!(len.is_multiple_of(chunk_len), "length must be multiple of chunk_len");
-
-        let mut a = 0;
-        let mut b = len - chunk_len;
-
-        let ptr = self_.as_mut_ptr();
-
-        // SAFETY: chunks are not overlapping and loop stops before at mid, chunk_len > 1
-        unsafe {
-            while a < b {
-                std::ptr::swap_nonoverlapping(ptr.add(a), ptr.add(b), chunk_len);
-                a += chunk_len;
-                b -= chunk_len;
-            }
+        let mut chunks = self_.chunks_exact_mut(chunk_len);
+        while let (Some(front), Some(back)) = (chunks.next(), chunks.next_back()) {
+            front.swap_with_slice(back);
         }
     }
 }
