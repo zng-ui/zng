@@ -1,3 +1,5 @@
+#![cfg_attr(any(target_os = "android", target_arch = "wasm32"), allow(unused))]
+
 //! Install and uninstall tasks.
 //!
 //! See [`SetupTask`] docs for a description of the steps an install or uninstall task runs.
