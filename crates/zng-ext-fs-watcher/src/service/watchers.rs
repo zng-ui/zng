@@ -3,18 +3,18 @@ use std::{
     collections::{HashMap, hash_map},
     io, mem,
     path::{Path, PathBuf},
+    sync::SyncView,
     time::Duration,
 };
 use zng_handle::{Handle, HandleOwner};
 use zng_task::channel::{self, ChannelError};
-use zng_task::parking_lot::Mutex;
 use zng_unit::TimeUnits;
 
 use crate::{WatcherHandle, fs_event};
 
 pub struct Watchers {
     dirs: HashMap<PathBuf, DirWatcher>,
-    watcher: Mutex<Box<dyn notify::Watcher + Send>>, // mutex for Sync only
+    watcher: SyncView<Box<dyn notify::Watcher + Send>>,
     // watcher for paths that the system watcher cannot watch yet.
     error_watcher: Option<PollWatcher>,
     poll_interval: Duration,
@@ -23,7 +23,7 @@ impl Watchers {
     pub fn new() -> Self {
         Self {
             dirs: HashMap::default(),
-            watcher: Mutex::new(Box::new(notify::NullWatcher)),
+            watcher: SyncView::new(Box::new(notify::NullWatcher)),
             error_watcher: None,
             poll_interval: 1.secs(),
         }
@@ -73,14 +73,14 @@ impl Watchers {
         let recursive = matches!(&mode, WatchMode::Descendants);
 
         if w.modes.is_empty() {
-            if Self::inner_watch_dir(&mut **self.watcher.get_mut(), &path, recursive).is_err() {
+            if Self::inner_watch_dir(&mut **self.watcher.as_mut(), &path, recursive).is_err() {
                 Self::inner_watch_error_dir(&mut self.error_watcher, &path, recursive, self.poll_interval);
                 w.is_in_error_watcher = true;
             }
         } else {
             let was_recursive = w.recursive();
             if !was_recursive && recursive {
-                let watcher = &mut **self.watcher.get_mut();
+                let watcher = &mut **self.watcher.as_mut();
 
                 if mem::take(&mut w.is_in_error_watcher) {
                     Self::inner_unwatch_dir(self.error_watcher.as_mut().unwrap(), &path);
@@ -99,7 +99,7 @@ impl Watchers {
     }
 
     fn cleanup(&mut self) {
-        let watcher = &mut **self.watcher.get_mut();
+        let watcher = &mut **self.watcher.as_mut();
         self.dirs.retain(|k, v| {
             let r = v.retain();
             if !r {
@@ -117,7 +117,7 @@ impl Watchers {
         self.poll_interval = interval;
         if let Err(e) = self
             .watcher
-            .get_mut()
+            .as_mut()
             .configure(notify::Config::default().with_poll_interval(interval))
         {
             tracing::error!("error setting the watcher poll interval: {e}");
@@ -128,7 +128,7 @@ impl Watchers {
     }
 
     pub fn init(&mut self) {
-        *self.watcher.get_mut() = match notify::recommended_watcher(super::notify_watcher_handler()) {
+        *self.watcher.as_mut() = match notify::recommended_watcher(super::notify_watcher_handler()) {
             Ok(w) => Box::new(w),
             Err(e) => {
                 tracing::error!("error creating watcher\n{e}\nfallback to slow poll watcher");
@@ -147,7 +147,7 @@ impl Watchers {
 
         self.cleanup();
 
-        let watcher = &mut **self.watcher.get_mut();
+        let watcher = &mut **self.watcher.as_mut();
         for (dir, w) in &mut self.dirs {
             let recursive = w.recursive();
             if Self::inner_watch_dir(watcher, dir.as_path(), recursive).is_err() {
@@ -158,7 +158,7 @@ impl Watchers {
     }
 
     pub fn deinit(&mut self) {
-        *self.watcher.get_mut() = Box::new(notify::NullWatcher);
+        *self.watcher.as_mut() = Box::new(notify::NullWatcher);
     }
 
     /// Returns Ok, or Err `PathNotFound` or `MaxFilesWatch` that can be handled using the fallback watcher.
@@ -281,7 +281,7 @@ impl Watchers {
                     // more performant system watcher.
                     Self::inner_unwatch_dir(self.error_watcher.as_mut().unwrap(), dir);
                     let recursive = w.recursive();
-                    if Self::inner_watch_dir(&mut **self.watcher.get_mut(), dir, recursive).is_err() {
+                    if Self::inner_watch_dir(&mut **self.watcher.as_mut(), dir, recursive).is_err() {
                         // failed again
                         Self::inner_watch_error_dir(&mut self.error_watcher, dir, recursive, self.poll_interval);
                         w.is_in_error_watcher = true;

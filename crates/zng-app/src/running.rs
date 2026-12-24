@@ -1,5 +1,10 @@
 use std::{
-    collections::HashMap, fmt, mem, path::PathBuf, sync::{Arc, SyncView}, task::Waker, time::{Duration, Instant},
+    collections::HashMap,
+    fmt, mem,
+    path::PathBuf,
+    sync::{Arc, SyncView},
+    task::Waker,
+    time::{Duration, Instant},
 };
 
 use crate::{Deadline, handler::HandlerExt as _, view_process::raw_events::RAW_FRAME_RENDERED_EVENT, window::WINDOWS_APP};

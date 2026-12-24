@@ -2,12 +2,12 @@
 
 //! IPC types.
 
+use std::sync::SyncView;
 use std::time::Duration;
 
 use crate::{AnyResult, Event, Request, Response};
 
 use zng_task::channel::{self, ChannelError, IpcReceiver, IpcSender};
-use zng_task::parking_lot::Mutex;
 use zng_txt::Txt;
 
 type AppInitMsg = (
@@ -50,9 +50,9 @@ impl AppInit {
         let (evt_sender, evt_recv) = channel::ipc_unbounded()?;
         init_sender.send_blocking((req_recv, rsp_sender, evt_sender))?;
         Ok((
-            RequestSender(Mutex::new(req_sender)),
-            ResponseReceiver(Mutex::new(rsp_recv)),
-            EventReceiver(Mutex::new(evt_recv)),
+            RequestSender(SyncView::new(req_sender)),
+            ResponseReceiver(SyncView::new(rsp_recv)),
+            EventReceiver(SyncView::new(evt_recv)),
         ))
     }
 }
@@ -66,9 +66,9 @@ pub fn connect_view_process(ipc_sender_name: Txt) -> Result<ViewChannels, channe
     let (req_recv, rsp_sender, evt_sender) = init_recv.recv_deadline_blocking(std::time::Duration::from_secs(crate::view_timeout()))?;
 
     Ok(ViewChannels {
-        request_receiver: RequestReceiver(Mutex::new(req_recv)),
-        response_sender: ResponseSender(Mutex::new(rsp_sender)),
-        event_sender: EventSender(Mutex::new(evt_sender)),
+        request_receiver: RequestReceiver(SyncView::new(req_recv)),
+        response_sender: ResponseSender(SyncView::new(rsp_sender)),
+        event_sender: EventSender(SyncView::new(evt_sender)),
     })
 }
 
@@ -89,10 +89,10 @@ pub struct ViewChannels {
 
 type IpcResult<T> = Result<T, ChannelError>;
 
-pub(crate) struct RequestSender(Mutex<IpcSender<Request>>);
+pub(crate) struct RequestSender(SyncView<IpcSender<Request>>);
 impl RequestSender {
     pub fn send(&mut self, req: Request) -> IpcResult<()> {
-        let r = self.0.get_mut().send_blocking(req);
+        let r = self.0.as_mut().send_blocking(req);
         if let Err(e) = &r {
             tracing::debug!("request sender error, {e}");
         }
@@ -111,11 +111,11 @@ impl Drop for RequestSender {
 /// to send back the response.
 ///
 /// [`Api::respond`]: crate::Api::respond
-pub struct RequestReceiver(Mutex<IpcReceiver<Request>>); // Mutex for Sync
+pub struct RequestReceiver(SyncView<IpcReceiver<Request>>);
 impl RequestReceiver {
     /// Receive one [`Request`].
     pub fn recv(&mut self) -> IpcResult<Request> {
-        let r = self.0.get_mut().recv_blocking();
+        let r = self.0.as_mut().recv_blocking();
         if let Err(e) = &r {
             tracing::debug!("request receiver error, {e}");
         }
@@ -135,7 +135,7 @@ impl Drop for RequestReceiver {
 /// Requests are received using [`RequestReceiver`] a response must be send for each request, synchronously.
 ///
 /// [`Api::respond`]: crate::Api::respond
-pub struct ResponseSender(Mutex<IpcSender<Response>>); // Mutex for Sync
+pub struct ResponseSender(SyncView<IpcSender<Response>>);
 impl ResponseSender {
     /// Send a response.
     ///
@@ -146,7 +146,7 @@ impl ResponseSender {
     /// [`must_be_send`]: Response::must_be_send
     pub fn send(&mut self, rsp: Response) -> IpcResult<()> {
         assert!(rsp.must_be_send());
-        let r = self.0.get_mut().send_blocking(rsp);
+        let r = self.0.as_mut().send_blocking(rsp);
         if let Err(e) = &r {
             tracing::debug!("response sender error, {e}");
         }
@@ -159,10 +159,10 @@ impl Drop for ResponseSender {
     }
 }
 
-pub(crate) struct ResponseReceiver(Mutex<IpcReceiver<Response>>);
+pub(crate) struct ResponseReceiver(SyncView<IpcReceiver<Response>>);
 impl ResponseReceiver {
     pub fn recv(&mut self) -> IpcResult<Response> {
-        let r = self.0.get_mut().recv_blocking();
+        let r = self.0.as_mut().recv_blocking();
         if let Err(e) = &r {
             tracing::debug!("response receiver error, {e}");
         }
@@ -181,21 +181,21 @@ impl Drop for ResponseReceiver {
 /// can be asynchronous, not related to the [`Api::respond`] calls.
 ///
 /// [`Api::respond`]: crate::Api::respond
-pub struct EventSender(Mutex<IpcSender<Event>>);
+pub struct EventSender(SyncView<IpcSender<Event>>);
 impl EventSender {
     /// Send an event notification.
     pub fn send(&mut self, ev: Event) -> IpcResult<()> {
-        let r = self.0.get_mut().send_blocking(ev);
+        let r = self.0.as_mut().send_blocking(ev);
         if let Err(e) = &r {
             tracing::debug!("event sender error, {e}");
         }
         r
     }
 }
-pub(crate) struct EventReceiver(Mutex<IpcReceiver<Event>>);
+pub(crate) struct EventReceiver(SyncView<IpcReceiver<Event>>);
 impl EventReceiver {
     pub fn recv(&mut self) -> IpcResult<Event> {
-        let r = self.0.get_mut().recv_blocking();
+        let r = self.0.as_mut().recv_blocking();
         if let Err(e) = &r {
             tracing::debug!("event receiver error, {e}");
         }
@@ -203,7 +203,7 @@ impl EventReceiver {
     }
 
     pub fn recv_timeout(&mut self, duration: Duration) -> IpcResult<Event> {
-        let r = self.0.get_mut().recv_deadline_blocking(duration);
+        let r = self.0.as_mut().recv_deadline_blocking(duration);
         if let Err(e) = &r {
             match e {
                 ChannelError::Timeout => {}

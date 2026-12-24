@@ -23,7 +23,13 @@
 
 mod cargo;
 mod node;
-use std::{collections::HashMap, fmt, io, mem, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    fmt, io, mem,
+    path::PathBuf,
+    sync::{Arc, SyncView},
+    time::Duration,
+};
 
 pub use cargo::BuildError;
 use node::*;
@@ -37,7 +43,7 @@ use zng_app::{
 use zng_app_context::{LocalContext, app_local};
 use zng_ext_fs_watcher::WATCHER;
 pub use zng_ext_hot_reload_proc_macros::hot_node;
-use zng_task::{SignalOnce, parking_lot::Mutex};
+use zng_task::SignalOnce;
 use zng_txt::Txt;
 use zng_unique_id::hot_reload::HOT_STATICS;
 use zng_unit::TimeUnits as _;
@@ -354,7 +360,7 @@ impl HOT_RELOAD {
     pub fn rebuilder(&self, rebuilder: impl FnMut(BuildArgs) -> Option<RebuildVar> + Send + 'static) {
         let rebuilder = Box::new(rebuilder);
         UPDATES.once_update("HOT_RELOAD.rebuilder", move || {
-            HOT_RELOAD_SV.write().rebuilders.get_mut().push(rebuilder);
+            HOT_RELOAD_SV.write().rebuilders.as_mut().push(rebuilder);
         });
     }
 
@@ -406,7 +412,7 @@ app_local! {
             watched_libs: HashMap::default(),
             static_patch: None,
             libs: vec![],
-            rebuilders: Mutex::new(vec![]),
+            rebuilders: SyncView::new(vec![]),
             status: zng_var::var(vec![]),
         };
         s.init();
@@ -418,9 +424,8 @@ struct HotReloadService {
     static_patch: Option<StaticPatch>,
 
     libs: Vec<HotLib>,
-    // mutex for Sync only
     #[expect(clippy::type_complexity)]
-    rebuilders: Mutex<Vec<Box<dyn FnMut(BuildArgs) -> Option<RebuildVar> + Send + 'static>>>,
+    rebuilders: SyncView<Vec<Box<dyn FnMut(BuildArgs) -> Option<RebuildVar> + Send + 'static>>>,
 
     status: Var<Vec<HotStatus>>,
 }
@@ -545,7 +550,7 @@ impl HotReloadService {
     }
 
     fn rebuild(&mut self, manifest_dir: Txt) -> (RebuildVar, SignalOnce) {
-        for r in self.rebuilders.get_mut() {
+        for r in self.rebuilders.as_mut() {
             let cancel = SignalOnce::new();
             let args = BuildArgs {
                 manifest_dir: manifest_dir.clone(),

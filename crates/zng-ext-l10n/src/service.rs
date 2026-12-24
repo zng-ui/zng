@@ -4,7 +4,7 @@ use std::{
     fmt, ops,
     path::PathBuf,
     str::FromStr,
-    sync::Arc,
+    sync::{Arc, SyncView},
 };
 
 use zng_app_context::app_local;
@@ -18,7 +18,7 @@ use crate::{
 };
 
 pub(super) struct L10nService {
-    source: Mutex<SwapL10nSource>, // Mutex for `Sync` only.
+    source: SyncView<SwapL10nSource>,
     sys_lang: Var<Langs>,
     app_lang: Var<Langs>,
 
@@ -29,7 +29,7 @@ impl L10nService {
     pub fn new() -> Self {
         let sys_lang = var(Langs::default());
         Self {
-            source: Mutex::new(SwapL10nSource::new()),
+            source: SyncView::new(SwapL10nSource::new()),
             app_lang: sys_lang.cow(),
             sys_lang,
             perm_res: vec![],
@@ -38,15 +38,15 @@ impl L10nService {
     }
 
     pub fn load(&mut self, source: impl L10nSource) {
-        self.source.get_mut().load(source);
+        self.source.as_mut().load(source);
     }
 
     pub fn available_langs(&mut self) -> Var<Arc<LangMap<HashMap<LangFilePath, PathBuf>>>> {
-        self.source.get_mut().available_langs()
+        self.source.as_mut().available_langs()
     }
 
     pub fn available_langs_status(&mut self) -> Var<LangResourceStatus> {
-        self.source.get_mut().available_langs_status()
+        self.source.as_mut().available_langs_status()
     }
 
     pub fn sys_lang(&self) -> Var<Langs> {
@@ -182,13 +182,13 @@ impl L10nService {
                     return r;
                 }
                 let (langs, file) = e.key();
-                let r = Self::new_resource_bundle(self.source.get_mut(), langs, file);
+                let r = Self::new_resource_bundle(self.source.as_mut(), langs, file);
                 e.insert(r.downgrade());
                 r
             }
             hash_map::Entry::Vacant(e) => {
                 let (langs, file) = e.key();
-                let r = Self::new_resource_bundle(self.source.get_mut(), langs, file);
+                let r = Self::new_resource_bundle(self.source.as_mut(), langs, file);
                 e.insert(r.downgrade());
                 r
             }
@@ -226,8 +226,8 @@ impl L10nService {
 
     pub fn lang_resource(&mut self, lang: Lang, file: LangFilePath) -> LangResource {
         LangResource {
-            res: self.source.get_mut().lang_resource(lang.clone(), file.clone()),
-            status: self.source.get_mut().lang_resource_status(lang, file),
+            res: self.source.as_mut().lang_resource(lang.clone(), file.clone()),
+            status: self.source.as_mut().lang_resource_status(lang, file),
         }
     }
 

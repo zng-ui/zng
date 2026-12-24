@@ -16,7 +16,7 @@ use std::{
     mem, panic,
     pin::Pin,
     sync::{
-        Arc,
+        Arc, SyncView,
         atomic::{AtomicBool, Ordering},
     },
     task::Poll,
@@ -2223,8 +2223,7 @@ pub(crate) fn extract_panic_message(p: &dyn Any) -> Option<&str> {
 }
 
 app_local! {
-    // Mutex for Sync only
-    static SPAWN_PANIC_HANDLERS: Mutex<SpawnPanicHandler> = Mutex::new(Box::new(|_| {}) as SpawnPanicHandler);
+    static SPAWN_PANIC_HANDLERS: SyncView<SpawnPanicHandler> = SyncView::new(Box::new(|_| {}) as SpawnPanicHandler);
 }
 
 /// Set a `handler` that is called when spawn tasks panic, replacing previous.
@@ -2259,9 +2258,9 @@ app_local! {
 /// Default handler outside apps does nothing. The `APP` builder sets a handler that resumes panic in
 /// the app thread, you can override this on app init, or any time after it is build.
 pub fn set_spawn_panic_handler(handler: impl FnMut(TaskPanicError) + Send + 'static) {
-    *SPAWN_PANIC_HANDLERS.write().get_mut() = Box::new(handler);
+    *SPAWN_PANIC_HANDLERS.write().as_mut() = Box::new(handler);
 }
 
 fn on_spawn_panic(p: TaskPanicError) {
-    SPAWN_PANIC_HANDLERS.write().get_mut()(p)
+    SPAWN_PANIC_HANDLERS.write().as_mut()(p)
 }

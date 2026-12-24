@@ -323,7 +323,7 @@ pub extern "C" fn extern_run_same_process(patch: &StaticPatch, run_app: extern "
         patch.install();
     }
 
-    run_same_process(move || run_app())
+    run_same_process(run_app)
 }
 #[cfg(ipc)]
 fn init_abort(info: &std::panic::PanicHookInfo) {
