@@ -17,6 +17,8 @@ error[E0308]: mismatched types
 note: method defined here
   --> $WORKSPACE/crates/zng-app/src/widget/base.rs
    |
+   | impl WidgetBase {
+...
    |     pub fn start_when_block(&mut self, inputs: Box<[WhenInput]>, state: Var<bool>, expr: &'static str, location: SourceLocation) {
    |            ^^^^^^^^^^^^^^^^
    = note: this error originates in the macro `zng::__proc_macro_util::var::expr_var` which comes from the expansion of the macro `Wgt` (in Nightly builds, run with -Z macro-backtrace for more info)

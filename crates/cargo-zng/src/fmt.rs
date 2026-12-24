@@ -84,7 +84,7 @@ pub fn run(mut args: FmtArgs) {
             let stream = code.parse().unwrap_or_else(|e| fatal!("cannot parse stdin, {e}"));
 
             let fmt_server = FmtFragServer::spawn(args.edition.clone());
-            let mut formatted = Box::pin(try_fmt_child_macros(&code, stream, &fmt_server));
+            let mut formatted = std::pin::pin!(try_fmt_child_macros(&code, stream, &fmt_server));
             let formatted = loop {
                 std::thread::sleep(Duration::from_millis(50));
                 match formatted

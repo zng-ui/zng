@@ -2,7 +2,7 @@ use std::{
     any::Any,
     mem::{self, DropGuard},
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, SyncView},
 };
 
 use zng_app::{
@@ -21,7 +21,6 @@ use zng_app::{
 };
 use zng_app_context::app_local;
 use zng_layout::unit::FrequencyUnits;
-use zng_task::parking_lot::Mutex;
 use zng_task::rayon::prelude::*;
 use zng_txt::{ToTxt as _, Txt, formatx};
 use zng_unique_id::{IdEntry, IdMap, IdSet};
@@ -49,9 +48,8 @@ pub(crate) struct WindowsService {
     pub(crate) default_cache_shaders: Var<bool>,
     parallel: Var<ParallelWin>,
     pub(crate) frame_duration_from_monitor: Var<bool>,
-    // Mutex for Sync
-    pub(crate) root_extenders: Mutex<Vec<Box<dyn FnMut(WindowRootExtenderArgs) -> UiNode + Send + 'static>>>,
-    pub(crate) open_nested_handlers: Mutex<Vec<Box<dyn FnMut(&mut OpenNestedHandlerArgs) + Send + 'static>>>,
+    pub(crate) root_extenders: SyncView<Vec<Box<dyn FnMut(WindowRootExtenderArgs) -> UiNode + Send + 'static>>>,
+    pub(crate) open_nested_handlers: SyncView<Vec<Box<dyn FnMut(&mut OpenNestedHandlerArgs) + Send + 'static>>>,
 
     pub(crate) windows: IdMap<WindowId, WindowInstance>,
     widget_update_buf: Vec<WidgetUpdateArgs>,
@@ -71,8 +69,8 @@ impl WindowsService {
             default_cache_shaders: var(true),
             parallel: var_default(),
             frame_duration_from_monitor: var(true),
-            root_extenders: Mutex::new(vec![]),
-            open_nested_handlers: Mutex::new(vec![]),
+            root_extenders: SyncView::new(vec![]),
+            open_nested_handlers: SyncView::new(vec![]),
 
             windows: IdMap::new(),
             widget_update_buf: vec![],
@@ -956,7 +954,7 @@ impl WINDOWS_EXTENSIONS {
     }
     fn register_root_extender_impl(&self, extender: Box<dyn FnMut(WindowRootExtenderArgs) -> UiNode + Send + 'static>) {
         UPDATES.once_update("WINDOWS.register_root_extender", move || {
-            WINDOWS_SV.write().root_extenders.get_mut().push(extender);
+            WINDOWS_SV.write().root_extenders.as_mut().push(extender);
         });
     }
 
@@ -979,7 +977,7 @@ impl WINDOWS_EXTENSIONS {
     }
     fn register_open_nested_handler_impl(&self, handler: Box<dyn FnMut(&mut OpenNestedHandlerArgs) + Send + 'static>) {
         UPDATES.once_update("WINDOWS.register_open_nested_handler", move || {
-            WINDOWS_SV.write().open_nested_handlers.get_mut().push(handler);
+            WINDOWS_SV.write().open_nested_handlers.as_mut().push(handler);
         });
     }
 

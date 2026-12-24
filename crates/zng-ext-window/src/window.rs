@@ -303,10 +303,10 @@ impl WindowInstance {
                 });
                 {
                     let mut s = WINDOWS_SV.write();
-                    extenders.append(s.root_extenders.get_mut());
-                    *s.root_extenders.get_mut() = extenders;
-                    nest_handlers.append(s.open_nested_handlers.get_mut());
-                    *s.open_nested_handlers.get_mut() = nest_handlers;
+                    extenders.append(s.root_extenders.as_mut());
+                    *s.root_extenders.as_mut() = extenders;
+                    nest_handlers.append(s.open_nested_handlers.as_mut());
+                    *s.open_nested_handlers.as_mut() = nest_handlers;
                 }
 
                 // init and request first info update
@@ -342,7 +342,6 @@ impl WindowInstance {
 pub(crate) struct WindowNode {
     pub(crate) win_ctx: WindowCtx,
     pub(crate) wgt_ctx: WidgetCtx,
-    // Mutex for Sync only
     pub(crate) root: Mutex<WindowRoot>,
 
     pub(crate) view_opening: VarHandle,

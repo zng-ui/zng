@@ -1,12 +1,17 @@
 #![allow(clippy::result_large_err)]
 
 use core::fmt;
-use std::{collections::VecDeque, io::Write, pin::Pin, sync::Arc};
+use std::{
+    collections::VecDeque,
+    io::Write,
+    pin::Pin,
+    sync::{Arc, SyncView},
+};
 
 use zng_app::{event::app_local, update::UPDATES};
 use zng_clone_move::clmv;
 use zng_ext_config::RawConfigValue;
-use zng_task::{Progress, parking_lot::Mutex};
+use zng_task::Progress;
 use zng_txt::Txt;
 use zng_var::{AnyVarValue, IntoVar, ResponderVar, ResponseVar, Var, VarEq, VarValue, const_var, response_var, var};
 
@@ -302,7 +307,7 @@ enum ElevatedWorkerState {
 
 pub(crate) struct Setup {
     task_types: Vec<SetupTaskType>,
-    queue: Mutex<VecDeque<SetupOp>>, // Mutex for +Sync only
+    queue: SyncView<VecDeque<SetupOp>>,
     status: Var<SetupStatus>,
     cancel: Var<bool>,
     elevated_worker: ElevatedWorkerState,
@@ -316,7 +321,7 @@ app_local! {
             #[cfg(windows)]
             SetupTaskType::new::<crate::task::RegisterUninstaller>(),
         ],
-        queue: Mutex::default(),
+        queue: SyncView::default(),
         status: var(SetupStatus::Idle),
         cancel: var(false),
         elevated_worker: ElevatedWorkerState::None,
@@ -788,13 +793,13 @@ impl Setup {
         }));
     }
     fn run_impl(&mut self, op: SetupOp) {
-        let q = self.queue.get_mut();
+        let q = self.queue.as_mut();
         q.push_back(op);
         if q.len() == 1 {
             zng_task::spawn(async {
                 fn next_op() -> Option<SetupOp> {
                     let mut sv = SETUP_SV.write();
-                    let op = sv.queue.get_mut().pop_front();
+                    let op = sv.queue.as_mut().pop_front();
                     if op.is_some() {
                         // ensure op will not retain errors from previous op
                         sv.status.set(SetupStatus::Idle);

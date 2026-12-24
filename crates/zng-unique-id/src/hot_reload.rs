@@ -255,6 +255,7 @@ macro_rules! lazy_static_patchable {
     ) => {
         $crate::paste! {
             #[allow(all)]
+            #[allow(clippy::type_complexity)] // not covered in allow(all) for some reason (Rust 1.101)
             fn [<_ $N:lower _hot>](__override: &mut Option<$T>) -> &'static $T {
                 fn __init() -> $T {
                     $e

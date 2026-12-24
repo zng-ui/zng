@@ -1843,8 +1843,8 @@ mod png_color {
             return None;
         }
 
-        let white_point = chromaticities.map_or_else(
-            || CIExyY {
+        let white_point = chromaticities.map_or(
+            CIExyY {
                 x: 0.3127,
                 y: 0.3290,
                 Y: 1.0,
@@ -1856,8 +1856,8 @@ mod png_color {
             },
         );
 
-        let primaries = chromaticities.map_or_else(
-            || CIExyYTRIPLE {
+        let primaries = chromaticities.map_or(
+            CIExyYTRIPLE {
                 Red: CIExyY { x: 0.64, y: 0.33, Y: 1.0 },
                 Green: CIExyY { x: 0.30, y: 0.60, Y: 1.0 },
                 Blue: CIExyY { x: 0.15, y: 0.06, Y: 1.0 },
