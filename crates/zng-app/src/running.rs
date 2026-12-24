@@ -1,10 +1,5 @@
 use std::{
-    collections::HashMap,
-    fmt, mem,
-    path::PathBuf,
-    sync::Arc,
-    task::Waker,
-    time::{Duration, Instant},
+    collections::HashMap, fmt, mem, path::PathBuf, sync::{Arc, SyncView}, task::Waker, time::{Duration, Instant},
 };
 
 use crate::{Deadline, handler::HandlerExt as _, view_process::raw_events::RAW_FRAME_RENDERED_EVENT, window::WINDOWS_APP};
@@ -856,7 +851,7 @@ impl APP {
     ///
     /// This method must be called in the app context.
     pub fn on_deinit(&self, handler: impl FnOnce(&AppDeinitArgs) + Send + 'static) {
-        ON_DEINIT.write().get_mut().push(Box::new(handler));
+        ON_DEINIT.write().as_mut().push(Box::new(handler));
     }
 
     fn call_init_handlers(&self, is_minimal: bool) {
@@ -877,7 +872,7 @@ impl APP {
     }
 
     fn call_deinit_handlers(&self) {
-        let handlers = mem::take(&mut *ON_DEINIT.write().get_mut());
+        let handlers = mem::take(&mut *ON_DEINIT.write().as_mut());
         let args = AppDeinitArgs {};
         for h in handlers {
             h(&args);
@@ -892,8 +887,7 @@ zng_unique_id::hot_static! {
     static ON_INIT_CALL: Mutex<()> = Mutex::new(());
 }
 app_local! {
-    // Mutex for Sync only
-    static ON_DEINIT: Mutex<Vec<Box<dyn FnOnce(&AppDeinitArgs) + Send + 'static>>> = const { Mutex::new(vec![]) };
+    static ON_DEINIT: SyncView<Vec<Box<dyn FnOnce(&AppDeinitArgs) + Send + 'static>>> = const { SyncView::new(vec![]) };
 }
 
 /// App main loop timer.
