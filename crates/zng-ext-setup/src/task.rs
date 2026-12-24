@@ -96,10 +96,11 @@ impl fmt::Display for TaskTypeId {
 ///
 /// # Elevated Steps
 ///
-/// Before any setup task starts [`SetupTask::hint_install_elevates`] or [`SetupTask::hint_uninstall_elevates`] are called for all tasks,
-/// if any hints `true` and elevated worker process is spawned immediately, this causes a system prompt to show for the user. Setup operations
+/// Before any install tasks starts [`SetupTask::hint_install_elevates`] is called for all tasks,
+/// if any hints `true` an elevated worker process is spawned immediately, this causes a system prompt to show for the user. Setup operations
 /// proceed on the current process, tasks that hinted elevation run elevated, if a step fail with [`SetupTaskError::RetryElevated`] it
-/// runs again elevated.
+/// runs again elevated. On uninstall tasks if the task was installed elevated the user is prompted immediately, or they can request `RetryElevated`
+/// during execution too.
 ///
 /// Note that if the current process already [`is_elevated`] the hint functions are not called. A `is_elevated` flag is provided by
 /// eah step args type.
