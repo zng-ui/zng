@@ -23,7 +23,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! zng = { version = "0.26.4", features = ["view_prebuilt"] }
+//! zng = { version = "0.27.0", features = ["view_prebuilt"] }
 //! ```
 //!
 //! ```no_run

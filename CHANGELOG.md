@@ -4,6 +4,9 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+
+## 0.27.0
+
 * Fix unsound casting helpers in `IpcBytesMut`.
     - **Breaking** `cast_reduce_in_place` and `cast_reduce_in_place_dyn` now restrict `T1: bytemuck::NoUninit`.
 * Implement automatic elevated worker in `SETUP`.
