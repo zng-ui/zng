@@ -701,7 +701,7 @@ impl<I: IpcValue, O: IpcValue> WorkerClient<I, O> {
     ///
     /// Note that you only need exclusive access to the client to register the request, the returned future is `'static`, you
     /// can run multiple tasks in parallel on the worker process.
-    pub fn run(&mut self, input: I) -> impl Future<Output = Result<O, RunError>> + Send + 'static {
+    pub fn run(&mut self, input: I) -> impl Future<Output = Result<O, RunError>> + Send + 'static + use<I, O> {
         self.run_request(input)
     }
 
