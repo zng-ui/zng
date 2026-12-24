@@ -113,7 +113,7 @@
 //!             let mut install_cfg = InstallConfig::new();
 //!
 //!             // first task, extract TAR read from SFX
-//!             let extract_cfg = setup_task::ExtractTarConfig::from_sfx(sfx.read_deferred("data"), destination.clone());
+//!             let extract_cfg = setup_task::ExtractTarConfig::from_sfx(sfx, "data", destination.clone());
 //!             install_cfg.push::<setup_task::ExtractTar>("extract", extract_cfg);
 //!
 //!             // second task, copy installer exe because it is the app exe too
