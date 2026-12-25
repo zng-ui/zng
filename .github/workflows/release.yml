@@ -709,7 +709,6 @@ jobs:
     permissions:
       contents: read
     runs-on: ubuntu-latest
-    if: always()
     needs: [publish-release, publish-doc]
     steps:
       - uses: geekyeggo/delete-artifact@v5
