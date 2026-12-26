@@ -126,6 +126,18 @@ impl<T> Sender<T> {
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
+
+    /// Returns true if all receivers for this channel have been dropped.
+    pub fn is_disconnected(&self) -> bool {
+        self.0.is_disconnected()
+    }
+
+    /// Gets if the channel buffer is full.
+    ///
+    /// Note that [`rendezvous`] channels are always full.
+    pub fn is_full(&self) -> bool {
+        self.0.is_full()
+    }
 }
 
 /// The receiving end of a channel.
@@ -262,6 +274,18 @@ impl<T> Receiver<T> {
     /// Note that [`rendezvous`] channels are always empty.
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    /// Gets if all senders for this channel have been dropped.
+    pub fn is_disconnected(&self) -> bool {
+        self.0.is_disconnected()
+    }
+
+    /// Gets if the channel buffer is full.
+    ///
+    /// Note that [`rendezvous`] channels are always full.
+    pub fn is_full(&self) -> bool {
+        self.0.is_full()
     }
 }
 

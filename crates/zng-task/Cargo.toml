@@ -15,7 +15,7 @@ keywords = ["gui", "ui", "user-interface", "zng"]
 # Enables real worker processes and IPC channels.
 #
 # Only enables in `cfg(not(any(target_os = "android", target_arch = "wasm32", target_os = "ios")))` builds.
-ipc = ["dep:ipc-channel", "dep:zng-unique-id", "dep:memmap2", "dep:windows", "dep:windows-core", "dep:sendfd"]
+ipc = ["dep:ipc-channel", "dep:zng-unique-id", "dep:memmap2", "dep:windows", "dep:windows-core", "dep:sendfd", "dep:postcard"]
 
 # Enables HTTP client tasks.
 http = [
@@ -87,6 +87,8 @@ cookie_store = { version = "0.22.0", default-features = false, features = ["serd
 async-compression = { version = "0.4.34", default-features = false, features = ["futures-io", "zstd", "brotli", "gzip"], optional = true }
 bytemuck = { version = "1.24.0", default-features = false, features = ["extern_crate_alloc"] }
 self_cell = "1.2.2"
+
+postcard = { version = "1", default-features = false, features = ["use-std"], optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 ipc-channel = { version = "0.23", default-features = false, optional = true }

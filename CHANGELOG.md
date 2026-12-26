@@ -4,6 +4,10 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+* Add `is_disconnected` and `is_full` methods for `zng::task::channel::{Sender, Receiver}`.
+* Add `WorkerClient::mux_channel` for lightweight multiplexing channels with worker processes.
+    - Add `WorkerMuxSender` and `WorkerMuxReceiver`.
+    - Fix limitations of side channels with elevated workers.
 
 ## 0.27.0
 

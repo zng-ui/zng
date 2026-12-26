@@ -129,7 +129,7 @@ impl<T: IpcValue> IpcReceiver<T> {
         }
     }
 
-    /// Block for an incoming value from the channel associated with this receiver.
+    /// Wait for an incoming value from the channel associated with this receiver.
     ///
     /// Returns an error if all senders have been dropped or the `deadline` is reached.
     pub async fn recv_deadline(&mut self, deadline: impl Into<Deadline>) -> Result<T, ChannelError> {
