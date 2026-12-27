@@ -24,4 +24,11 @@ ignore = [
     "RUSTSEC-2026-0371",
     "RUSTSEC-2026-0370",
     "RUSTSEC-2026-0372",
+
+    # zbus crates need upgrading
+    #
+    # already upgraded in project crates
+    # 
+    # accesskit_unix too
+    "RUSTSEC-2026-0724",
 ]
