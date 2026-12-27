@@ -102,11 +102,12 @@
 //! it can be too little in some test runner machines. You can set the `"ZNG_TASK_WORKER_TIMEOUT"` environment variable to a custom
 //! timeout in seconds. The minimum value is 1 second, set to 0 or empty use the default timeout.
 
-use std::{fmt, marker::PhantomData, path::PathBuf, pin::Pin, process::Stdio, sync::Arc};
+use std::{cell::RefCell, fmt, marker::PhantomData, mem, path::PathBuf, pin::Pin, process::Stdio, sync::Arc};
 
 use futures_lite::io;
 use parking_lot::Mutex;
-use zng_clone_move::{async_clmv, clmv};
+use zng_clone_move::clmv;
+use zng_time::Deadline;
 use zng_txt::Txt;
 use zng_unique_id::IdMap;
 use zng_unit::TimeUnits as _;
@@ -205,10 +206,9 @@ impl Worker {
     /// The output type could in principle contain IPC resources, but currently this panics on Windows, this might be solved upstream in the
     /// `ipc-channel` crate (last reviewed v0.23.2).
     ///
-    /// You can use named channels as a workaround, create a channel in any side and send only the name, connect on the other side,
-    /// named channels work reliably across the privilege boundary. A workaround for `IpcBytes` is sending a cloned `Vec<u8>`, or if the payload is too
-    /// big, saving to a temporary file and sending only the file path, if your security constrains allow it. Note that on macOS named channels
-    /// must be created on the worker-process (the root process).
+    /// You can use [`WorkerClient::mux_channel`] as a workaround, these virtual channels are multiplexed over the worker input/output channels
+    /// so they always work. A workaround for `IpcBytes` is sending a cloned `Vec<u8>`, or if the payload is too
+    /// big, saving to a temporary file and sending only the file path, if your security constrains allow it.
     ///
     /// On Unix (Linux and macOS) a `/tmp` directory is used to pass the worker input/output channel names, this can fail if the root instance runs
     /// in an isolated mount namespace, such as a PrivateTmp service or a container, this is unlikely to affect normal desktop or CLI apps, but if you
@@ -258,8 +258,10 @@ impl Worker {
 pub struct WorkerClient<I: IpcValue, O: IpcValue> {
     running: Option<(std::thread::JoinHandle<()>, WorkerProcess)>,
 
-    sender: IpcSender<Request<I>>,
+    sender: Arc<Mutex<IpcSender<Request<I>>>>,
     requests: Arc<Mutex<IdMap<RequestId, channel::Sender<O>>>>,
+
+    mux_ctx: Option<Box<dyn WorkerContext>>,
 
     _p: PhantomData<fn(I) -> O>,
 
@@ -558,19 +560,15 @@ impl<I: IpcValue, O: IpcValue> WorkerClient<I, O> {
             }
         }
 
-        // elevated connection may need to set env vars, take opportunity to test/warmup the channels
-        // as channels across privilege boundaries have, this way if it will fail at least it
-        // fails immediately
-        if elevate
-            && let Ok(s) = &mut request_sender
+        if let Ok(s) = &mut request_sender
             && let Ok(r) = &mut response_receiver
         {
-            if let Err(e) = s.send_blocking(Request::SetElevatedEnv(elevated_env_vars)) {
+            if let Err(e) = s.send_blocking(Request::Init(elevated_env_vars)) {
                 request_sender = Err(e);
             } else {
                 match r.recv_deadline(timeout.secs()).await {
                     Ok(r) => match r {
-                        Response::SetElevatedEnv => {}
+                        Response::Inited => {}
                         _ => panic!("unexpected init response"),
                     },
                     Err(e) => response_receiver = Err(e),
@@ -603,6 +601,13 @@ impl<I: IpcValue, O: IpcValue> WorkerClient<I, O> {
             }
         };
 
+        let sender = Arc::new(Mutex::new(request_sender));
+        let mux_receivers = Arc::default();
+        let mux_ctx = WorkerContextClient {
+            sender: sender.clone(),
+            mux_receivers: Arc::clone(&mux_receivers),
+        };
+
         let requests = Arc::new(Mutex::new(IdMap::<RequestId, channel::Sender<O>>::new()));
         let receiver = std::thread::Builder::new()
             .name("task-ipc-recv".into())
@@ -616,6 +621,18 @@ impl<I: IpcValue, O: IpcValue> WorkerClient<I, O> {
                             }
                             None => tracing::error!("worker responded to unknown request #{}", id.sequential()),
                         },
+                        Ok(Response::Mux(cid, msg)) => {
+                            let mut rmv = matches!(&msg, MuxMessage::Disconnected);
+                            if let Some(s) = mux_receivers.lock().get(&cid) {
+                                let r = s.send_blocking(msg);
+                                rmv |= r.is_err();
+                            } else {
+                                tracing::debug!("worker sent to unknown mux channel #{}", cid.sequential());
+                            }
+                            if rmv {
+                                mux_receivers.lock().remove(&cid);
+                            }
+                        }
                         Err(e) => match e {
                             ChannelError::Disconnected { .. } => {
                                 requests.lock().clear();
@@ -626,7 +643,7 @@ impl<I: IpcValue, O: IpcValue> WorkerClient<I, O> {
                                 break;
                             }
                         },
-                        Ok(Response::SetElevatedEnv) => panic!("unexpected response"),
+                        Ok(Response::Inited) => panic!("unexpected response"),
                     }
                 }
             }))
@@ -634,10 +651,11 @@ impl<I: IpcValue, O: IpcValue> WorkerClient<I, O> {
 
         Ok(Self {
             running: Some((receiver, worker)),
-            sender: request_sender,
+            sender,
             _p: PhantomData,
             crash: None,
             requests,
+            mux_ctx: Some(Box::new(mux_ctx)),
         })
     }
 
@@ -647,7 +665,7 @@ impl<I: IpcValue, O: IpcValue> WorkerClient<I, O> {
             while !self.requests.lock().is_empty() {
                 crate::deadline(100.ms()).await;
             }
-            let _ = self.sender.send_blocking(Request::Shutdown);
+            let _ = self.sender.lock().send_blocking(Request::Shutdown);
 
             // wait graceful shutdown for 2s
             let mut r = None;
@@ -716,7 +734,13 @@ impl<I: IpcValue, O: IpcValue> WorkerClient<I, O> {
         let requests = self.requests.clone();
         requests.lock().insert(id, sx);
 
-        let send_r = self.sender.send_blocking(Request::Run(id, request));
+        let send_r = {
+            WORKER_MUX_CTX.with_borrow_mut(|w| std::mem::swap(w, &mut self.mux_ctx));
+            let _restore = std::mem::DropGuard::new((), |_| {
+                WORKER_MUX_CTX.with_borrow_mut(|w| std::mem::swap(w, &mut self.mux_ctx));
+            });
+            self.sender.lock().send_blocking(Request::Run(id, request))
+        };
 
         Box::pin(async move {
             if let Err(e) = send_r {
@@ -788,6 +812,25 @@ impl<I: IpcValue, O: IpcValue> WorkerClient<I, O> {
 
         self.crash.clone()
     }
+
+    /// Create a virtual channel that can be sent in an `I` request. The channel
+    /// messages are multiplexed over the existing `run` IPC channels.
+    ///
+    /// This channel is lightweight, it does not use any system resource, and it works across
+    /// security boundaries, like elevated workers.
+    ///
+    /// This channel can only be used to communicate with the worker, attempting to use
+    /// both ends in the same process, or in a different IPC context will fail.
+    pub fn mux_channel<T: IpcValue>(&mut self) -> (WorkerMuxSender<T>, WorkerMuxReceiver<T>) {
+        let state = Arc::new(Mutex::new(MuxChannelState::Init { buf: vec![] }));
+        (
+            WorkerMuxSender {
+                state: state.clone(),
+                _type: PhantomData,
+            },
+            WorkerMuxReceiver { state, _type: PhantomData },
+        )
+    }
 }
 impl<I: IpcValue, O: IpcValue> Drop for WorkerClient<I, O> {
     fn drop(&mut self) {
@@ -805,7 +848,11 @@ impl<I: IpcValue, O: IpcValue> Drop for WorkerClient<I, O> {
 /// Run [`Worker`] requests on the worker process.
 pub struct WorkerServer<I: IpcValue, O: IpcValue> {
     request_receiver: IpcReceiver<Request<I>>,
-    response_sender: Option<IpcSender<Response<O>>>,
+    response_sender: Arc<Mutex<IpcSender<Response<O>>>>,
+
+    mux_ctx: Option<Box<dyn WorkerContext>>,
+    mux_receivers: Arc<Mutex<IdMap<MuxChannelId, crate::channel::Sender<MuxMessage>>>>,
+    shutdown: bool,
 }
 impl<I: IpcValue, O: IpcValue> WorkerServer<I, O> {
     /// If the current process is a worker process connect with the client channels.
@@ -853,9 +900,21 @@ impl<I: IpcValue, O: IpcValue> WorkerServer<I, O> {
             }
         }
 
+        let sender = Arc::new(Mutex::new(response_sender));
+        let mux_receivers = Arc::new(Mutex::default());
+
+        let mux_ctx = WorkerContextServer {
+            sender: sender.clone(),
+            mux_receivers: Arc::clone(&mux_receivers),
+        };
+
         Some(Self {
             request_receiver,
-            response_sender: Some(response_sender),
+            response_sender: sender,
+
+            mux_ctx: Some(Box::new(mux_ctx)),
+            mux_receivers,
+            shutdown: false,
         })
     }
 
@@ -869,25 +928,44 @@ impl<I: IpcValue, O: IpcValue> WorkerServer<I, O> {
     where
         F: Future<Output = O> + Send + 'static,
     {
-        let mut response_sender = self.response_sender.take().unwrap();
         loop {
-            match self.request_receiver.recv_blocking() {
+            let r = {
+                WORKER_MUX_CTX.with_borrow_mut(|w| std::mem::swap(w, &mut self.mux_ctx));
+                let _restore = std::mem::DropGuard::new((), |_| {
+                    WORKER_MUX_CTX.with_borrow_mut(|w| std::mem::swap(w, &mut self.mux_ctx));
+                });
+                self.request_receiver.recv_blocking()
+            };
+            match r {
                 Ok(request) => match request {
                     Request::Run(id, r) => {
                         let task = on_request(RequestArgs { request: r });
-                        crate::spawn(async_clmv!(mut response_sender, {
+                        let sx = self.response_sender.clone();
+                        crate::spawn(async move {
                             let output = task.await;
-                            let _ = response_sender.send_blocking(Response::Out(id, output));
-                        }));
+                            let _ = sx.lock().send_blocking(Response::Out(id, output));
+                        });
                     }
-                    Request::SetElevatedEnv(vars) => {
+                    Request::Mux(cid, msg) => {
+                        let mut rmv = matches!(&msg, MuxMessage::Disconnected);
+                        if let Some(s) = self.mux_receivers.lock().get(&cid) {
+                            let r = s.send_blocking(msg);
+                            rmv |= r.is_err();
+                        } else {
+                            tracing::debug!("client sent to unknown mux channel #{}", cid.sequential());
+                        }
+                        if rmv {
+                            self.mux_receivers.lock().remove(&cid);
+                        }
+                    }
+                    Request::Init(vars) => {
                         for (key, value) in vars {
-                            // SAFETY: SetElevatedEnv is called before any task runs
+                            // SAFETY: Init is called before any task runs
                             unsafe {
                                 std::env::set_var(key, value);
                             }
                         }
-                        let _ = response_sender.send_blocking(Response::SetElevatedEnv);
+                        let _ = self.response_sender.lock().send_blocking(Response::Inited);
                     }
                     Request::Shutdown => break,
                 },
@@ -903,6 +981,7 @@ impl<I: IpcValue, O: IpcValue> WorkerServer<I, O> {
                 },
             }
         }
+        self.shutdown = true;
 
         zng_env::exit(0)
     }
@@ -917,33 +996,54 @@ impl<I: IpcValue, O: IpcValue> WorkerServer<I, O> {
     where
         F: Future<Output = O> + Send + 'static,
     {
-        match self.request_receiver.recv().await {
+        if self.shutdown {
+            return std::ops::ControlFlow::Break(());
+        }
+
+        let r = {
+            WORKER_MUX_CTX.with_borrow_mut(|w| std::mem::swap(w, &mut self.mux_ctx));
+            let _restore = std::mem::DropGuard::new((), |_| {
+                WORKER_MUX_CTX.with_borrow_mut(|w| std::mem::swap(w, &mut self.mux_ctx));
+            });
+            self.request_receiver.recv().await
+        };
+        match r {
             Ok(request) => {
-                let response_sender = match self.response_sender.as_mut() {
-                    Some(s) => s,
-                    None => return std::ops::ControlFlow::Break(()),
-                };
                 match request {
                     Request::Run(id, r) => {
                         let task = on_request(RequestArgs { request: r });
-                        crate::spawn(async_clmv!(mut response_sender, {
+                        let sx = self.response_sender.clone();
+                        crate::spawn(async move {
                             let output = task.await;
-                            let _ = response_sender.send_blocking(Response::Out(id, output));
-                        }));
+                            let _ = sx.lock().send_blocking(Response::Out(id, output));
+                        });
                         std::ops::ControlFlow::Continue(())
                     }
-                    Request::SetElevatedEnv(vars) => {
+                    Request::Mux(cid, msg) => {
+                        let mut rmv = matches!(&msg, MuxMessage::Disconnected);
+                        if let Some(s) = self.mux_receivers.lock().get(&cid) {
+                            let r = s.send_blocking(msg);
+                            rmv |= r.is_err();
+                        } else {
+                            tracing::debug!("client sent to unknown mux channel #{}", cid.sequential());
+                        }
+                        if rmv {
+                            self.mux_receivers.lock().remove(&cid);
+                        }
+                        std::ops::ControlFlow::Continue(())
+                    }
+                    Request::Init(vars) => {
                         for (key, value) in vars {
-                            // SAFETY: SetElevatedEnv is called before any task runs
+                            // SAFETY: Init is called before any task runs
                             unsafe {
                                 std::env::set_var(key, value);
                             }
                         }
-                        let _ = self.response_sender.as_mut().unwrap().send_blocking(Response::SetElevatedEnv);
+                        let _ = self.response_sender.lock().send_blocking(Response::Inited);
                         std::ops::ControlFlow::Continue(())
                     }
                     Request::Shutdown => {
-                        self.response_sender = None;
+                        self.shutdown = true;
                         std::ops::ControlFlow::Break(())
                     }
                 }
@@ -954,7 +1054,7 @@ impl<I: IpcValue, O: IpcValue> WorkerServer<I, O> {
                         Some(e) => tracing::error!("exit worker, disconnected, {e}"),
                         None => tracing::debug!("exit worker, disconnected"),
                     }
-                    self.response_sender = None;
+                    self.shutdown = true;
                     std::ops::ControlFlow::Break(())
                 }
                 ChannelError::Timeout => unreachable!(),
@@ -964,7 +1064,7 @@ impl<I: IpcValue, O: IpcValue> WorkerServer<I, O> {
 }
 impl<I: IpcValue, O: IpcValue> Drop for WorkerServer<I, O> {
     fn drop(&mut self) {
-        if self.response_sender.is_some() {
+        if !self.shutdown {
             panic!("worker server did not shutdown")
         }
     }
@@ -1104,21 +1204,25 @@ impl std::error::Error for WorkerCrashError {}
 #[derive(serde::Serialize, serde::Deserialize)]
 enum Request<I> {
     Run(RequestId, I),
-    // this is always send to test the channel
-    SetElevatedEnv(Vec<(Txt, Txt)>),
+    Init(Vec<(Txt, Txt)>),
+    Mux(MuxChannelId, MuxMessage),
     Shutdown,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
 enum Response<O> {
     Out(RequestId, O),
-    // response to test the channel
-    SetElevatedEnv,
+    Inited,
+    Mux(MuxChannelId, MuxMessage),
 }
 
 zng_unique_id::unique_id_64! {
     #[derive(serde::Serialize, serde::Deserialize)]
     struct RequestId;
+}
+zng_unique_id::unique_id_32! {
+    #[derive(serde::Serialize, serde::Deserialize, Debug)]
+    struct MuxChannelId;
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1557,5 +1661,541 @@ mod windows_impl {
         let _ = std::fs::remove_dir(dir);
 
         Ok(true)
+    }
+}
+
+enum MuxChannelState {
+    /// Sender and Receiver are on the client process.
+    ///
+    /// Associate value is a buffer of sent messages.
+    Init {
+        buf: Vec<MuxMessage>,
+    },
+
+    /// Sender is on the client process, receiver is on the worker process.
+    ///
+    /// This state instance is on the client process.
+    ClientSender {
+        id: MuxChannelId,
+        sender: Box<dyn MuxSender>,
+    },
+    /// Sender is on the client process, receiver is on the worker process.
+    ///
+    /// This state instance is on the worker process.
+    WorkerReceiver {
+        id: MuxChannelId,
+        receiver: crate::channel::Receiver<MuxMessage>,
+        disconnect_sender: Box<dyn MuxSender>,
+    },
+
+    /// Sender is on the worker process, receiver is on the client process.
+    ///
+    /// This state instance is on the worker process.
+    WorkerSender {
+        id: MuxChannelId,
+        sender: Box<dyn MuxSender>,
+    },
+
+    /// Sender is on the worker process, receiver is on the client process.
+    ///
+    /// This state instance is on the client process.
+    ClientReceiver {
+        id: MuxChannelId,
+        receiver: crate::channel::Receiver<MuxMessage>,
+        disconnect_sender: Box<dyn MuxSender>,
+    },
+
+    Disconnected,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+enum MuxMessage {
+    Value(serde_bytes::ByteBuf),
+    Disconnected,
+}
+
+trait MuxSender: Send + Sync {
+    fn send(&self, id: MuxChannelId, msg: MuxMessage) -> Result<(), ChannelError>;
+}
+impl<I: IpcValue> MuxSender for std::sync::Weak<Mutex<IpcSender<Request<I>>>> {
+    fn send(&self, id: MuxChannelId, msg: MuxMessage) -> Result<(), ChannelError> {
+        match self.upgrade() {
+            Some(s) => s.lock().send_blocking(Request::Mux(id, msg)),
+            None => Err(ChannelError::disconnected()),
+        }
+    }
+}
+impl<O: IpcValue> MuxSender for std::sync::Weak<Mutex<IpcSender<Response<O>>>> {
+    fn send(&self, id: MuxChannelId, msg: MuxMessage) -> Result<(), ChannelError> {
+        match self.upgrade() {
+            Some(s) => s.lock().send_blocking(Response::Mux(id, msg)),
+            None => Err(ChannelError::disconnected()),
+        }
+    }
+}
+impl MuxSender for ChannelError {
+    fn send(&self, _: MuxChannelId, _: MuxMessage) -> Result<(), ChannelError> {
+        Err(self.clone())
+    }
+}
+
+/// The transmitting end of a worker multiplexed channel.
+///
+/// See [`WorkerClient::mux_channel`] for more details.
+pub struct WorkerMuxSender<T: IpcValue> {
+    state: Arc<Mutex<MuxChannelState>>,
+    _type: PhantomData<fn(T)>,
+}
+impl<T: IpcValue> fmt::Debug for WorkerMuxSender<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.state.try_lock() {
+            Some(s) => match &*s {
+                MuxChannelState::Init { buf, .. } => write!(f, "WorkerMuxSender({} pending)", buf.len()),
+                MuxChannelState::ClientSender { id, .. }
+                | MuxChannelState::WorkerReceiver { id, .. }
+                | MuxChannelState::WorkerSender { id, .. }
+                | MuxChannelState::ClientReceiver { id, .. } => write!(f, "WorkerMuxSender(#{})", id.sequential()),
+                MuxChannelState::Disconnected => write!(f, "WorkerMuxSender(disconnected)"),
+            },
+            None => write!(f, "WorkerMuxSender(locked)"),
+        }
+    }
+}
+impl<T: IpcValue> serde::Serialize for WorkerMuxSender<T> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let mut s = self.state.lock();
+        match mem::replace(&mut *s, MuxChannelState::Disconnected) {
+            MuxChannelState::Init { buf } => {
+                if !buf.is_empty() {
+                    return Err(serde::ser::Error::custom("cannot send mux sender, already used in client"));
+                }
+                WORKER_MUX_CTX.with_borrow(|w| match w {
+                    Some(w) => {
+                        let id = MuxChannelId::new_unique();
+                        let ok = serde::ser::Serialize::serialize(&id, serializer)?;
+
+                        let (sx, rx) = crate::channel::unbounded();
+                        w.subscribe_recv(id, sx);
+
+                        *s = MuxChannelState::ClientReceiver {
+                            id,
+                            receiver: rx,
+                            disconnect_sender: w.sender(),
+                        };
+                        Ok(ok)
+                    }
+                    None => Err(serde::ser::Error::custom("cannot serialize mux sender outside worker channel")),
+                })
+            }
+            _ => Err(serde::ser::Error::custom("cannot send mux sender, invalid state")),
+        }
+    }
+}
+impl<'de, T: IpcValue> serde::Deserialize<'de> for WorkerMuxSender<T> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        WORKER_MUX_CTX.with_borrow(|w| match w {
+            Some(w) => {
+                let id: MuxChannelId = serde::Deserialize::deserialize(deserializer)?;
+                let sender = w.sender();
+                Ok(Self {
+                    state: Arc::new(Mutex::new(MuxChannelState::WorkerSender { id, sender })),
+                    _type: PhantomData,
+                })
+            }
+            None => Err(serde::de::Error::custom("cannot deserialize mux sender outside worker channel")),
+        })
+    }
+}
+impl<T: IpcValue> WorkerMuxSender<T> {
+    /// Send a value into the channel.
+    ///
+    /// IPC channels are unbounded, this never blocks in the current release.
+    pub fn send_blocking(&mut self, msg: T) -> Result<(), ChannelError> {
+        match postcard::to_stdvec(&msg) {
+            Ok(msg) => {
+                let msg = MuxMessage::Value(serde_bytes::ByteBuf::from(msg));
+                let mut state = self.state.lock();
+                match &mut *state {
+                    MuxChannelState::Init { buf } => {
+                        buf.push(msg);
+                        Ok(())
+                    }
+                    MuxChannelState::ClientSender { id, sender } | MuxChannelState::WorkerSender { id, sender } => {
+                        if let Err(e) = sender.send(*id, msg) {
+                            // entire IPC channel disconnected
+                            *state = MuxChannelState::Disconnected;
+                            return Err(e);
+                        }
+                        Ok(())
+                    }
+                    MuxChannelState::Disconnected => Err(ChannelError::disconnected()),
+                    _ => unreachable!(),
+                }
+            }
+            Err(e) => {
+                // disconnect, like IpcSender, but only "disconnects" the mux channel.
+                let e = ChannelError::disconnected_by(e);
+                match mem::replace(&mut *self.state.lock(), MuxChannelState::Disconnected) {
+                    MuxChannelState::ClientSender { id, sender } | MuxChannelState::WorkerSender { id, sender } => {
+                        let _ = sender.send(id, MuxMessage::Disconnected);
+                    }
+                    _ => {}
+                }
+                Err(e)
+            }
+        }
+    }
+}
+impl<T: IpcValue> Drop for WorkerMuxSender<T> {
+    fn drop(&mut self) {
+        let mut s = self.state.lock();
+        match &*s {
+            MuxChannelState::Init { .. } => *s = MuxChannelState::Disconnected,
+            MuxChannelState::ClientSender { id, sender } | MuxChannelState::WorkerSender { id, sender } => {
+                let _ = sender.send(*id, MuxMessage::Disconnected);
+                *s = MuxChannelState::Disconnected;
+            }
+            _ => {}
+        }
+    }
+}
+
+trait WorkerContext: Send + Sync {
+    fn sender(&self) -> Box<dyn MuxSender>;
+    fn subscribe_recv(&self, id: MuxChannelId, s: crate::channel::Sender<MuxMessage>);
+}
+thread_local! {
+    static WORKER_MUX_CTX: RefCell<Option<Box<dyn WorkerContext>>> = const { RefCell::new(None) };
+}
+struct WorkerContextClient<I: IpcValue> {
+    sender: Arc<Mutex<crate::channel::IpcSender<Request<I>>>>,
+    mux_receivers: Arc<Mutex<IdMap<MuxChannelId, crate::channel::Sender<MuxMessage>>>>,
+}
+impl<I: IpcValue> WorkerContext for WorkerContextClient<I> {
+    fn sender(&self) -> Box<dyn MuxSender> {
+        Box::new(Arc::downgrade(&self.sender))
+    }
+
+    fn subscribe_recv(&self, id: MuxChannelId, s: crate::channel::Sender<MuxMessage>) {
+        let mut mr = self.mux_receivers.lock();
+        mr.retain(|_, s| !s.is_disconnected());
+        mr.insert(id, s);
+    }
+}
+struct WorkerContextServer<O: IpcValue> {
+    sender: Arc<Mutex<crate::channel::IpcSender<Response<O>>>>,
+    mux_receivers: Arc<Mutex<IdMap<MuxChannelId, crate::channel::Sender<MuxMessage>>>>,
+}
+impl<O: IpcValue> WorkerContext for WorkerContextServer<O> {
+    fn sender(&self) -> Box<dyn MuxSender> {
+        Box::new(Arc::downgrade(&self.sender))
+    }
+
+    fn subscribe_recv(&self, id: MuxChannelId, s: crate::channel::Sender<MuxMessage>) {
+        let mut mr = self.mux_receivers.lock();
+        mr.retain(|_, s| !s.is_disconnected());
+        mr.insert(id, s);
+    }
+}
+
+/// The receiving end of a worker multiplexed channel.
+///
+/// See [`WorkerClient::mux_channel`] for more details.
+pub struct WorkerMuxReceiver<T: IpcValue> {
+    state: Arc<Mutex<MuxChannelState>>,
+    _type: PhantomData<fn(T)>,
+}
+impl<T: IpcValue> fmt::Debug for WorkerMuxReceiver<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.state.try_lock() {
+            Some(s) => match &*s {
+                MuxChannelState::Init { buf, .. } => write!(f, "WorkerMuxReceiver({} pending)", buf.len()),
+                MuxChannelState::ClientSender { id, .. }
+                | MuxChannelState::WorkerReceiver { id, .. }
+                | MuxChannelState::WorkerSender { id, .. }
+                | MuxChannelState::ClientReceiver { id, .. } => write!(f, "WorkerMuxReceiver(#{})", id.sequential()),
+                MuxChannelState::Disconnected => write!(f, "WorkerMuxReceiver(disconnected)"),
+            },
+            None => write!(f, "WorkerMuxReceiver(locked)"),
+        }
+    }
+}
+impl<T: IpcValue> serde::Serialize for WorkerMuxReceiver<T> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let mut s = self.state.lock();
+        match mem::replace(&mut *s, MuxChannelState::Disconnected) {
+            MuxChannelState::Init { buf } => WORKER_MUX_CTX.with_borrow(|w| match w {
+                Some(w) => {
+                    let id = MuxChannelId::new_unique();
+                    let ok = serde::Serialize::serialize(&(id, buf), serializer)?;
+                    *s = MuxChannelState::ClientSender { id, sender: w.sender() };
+                    Ok(ok)
+                }
+                None => Err(serde::ser::Error::custom("cannot serialize mux sender outside worker channel")),
+            }),
+            _ => Err(serde::ser::Error::custom("cannot send mux receiver, invalid state")),
+        }
+    }
+}
+impl<'de, T: IpcValue> serde::Deserialize<'de> for WorkerMuxReceiver<T> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        WORKER_MUX_CTX.with_borrow(|w| match w {
+            Some(w) => {
+                let (id, buf): (MuxChannelId, Vec<MuxMessage>) = serde::Deserialize::deserialize(deserializer)?;
+                let (sx, rx) = crate::channel::unbounded();
+                for msg in buf {
+                    sx.send_blocking(msg).unwrap();
+                }
+                w.subscribe_recv(id, sx);
+                Ok(Self {
+                    state: Arc::new(Mutex::new(MuxChannelState::WorkerReceiver {
+                        id,
+                        receiver: rx,
+                        disconnect_sender: w.sender(),
+                    })),
+                    _type: PhantomData,
+                })
+            }
+            None => Err(serde::de::Error::custom("cannot deserialize mux receiver outside worker channel")),
+        })
+    }
+}
+impl<T: IpcValue> WorkerMuxReceiver<T> {
+    /// Wait for an incoming value from the channel associated with this receiver.
+    ///
+    /// Returns an error if all senders have been dropped.
+    pub async fn recv(&mut self) -> Result<T, ChannelError> {
+        let (worker, id, receiver, disconnect_sender) = match mem::replace(&mut *self.state.lock(), MuxChannelState::Disconnected) {
+            MuxChannelState::Init { .. } => return Err(ChannelError::disconnected_by("cannot receive before sending sender")),
+            MuxChannelState::Disconnected => return Err(ChannelError::disconnected()),
+            MuxChannelState::WorkerReceiver {
+                id,
+                receiver,
+                disconnect_sender,
+            } => (true, id, receiver, disconnect_sender),
+            MuxChannelState::ClientReceiver {
+                id,
+                receiver,
+                disconnect_sender,
+            } => (false, id, receiver, disconnect_sender),
+            _ => unreachable!(),
+        };
+        match receiver.recv().await {
+            Ok(msg) => match msg {
+                MuxMessage::Value(v) => match postcard::from_bytes(&v) {
+                    Ok(v) => {
+                        *self.state.lock() = match worker {
+                            true => MuxChannelState::WorkerReceiver {
+                                id,
+                                receiver,
+                                disconnect_sender,
+                            },
+                            false => MuxChannelState::ClientReceiver {
+                                id,
+                                receiver,
+                                disconnect_sender,
+                            },
+                        };
+                        Ok(v)
+                    }
+                    Err(e) => Err(ChannelError::disconnected_by(e)),
+                },
+                MuxMessage::Disconnected => Err(ChannelError::disconnected()),
+            },
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Wait for an incoming value from the channel associated with this receiver.
+    ///
+    /// Returns an error if all senders have been dropped or the `deadline` is reached.
+    pub async fn recv_deadline(&mut self, deadline: impl Into<Deadline>) -> Result<T, ChannelError> {
+        let (worker, id, receiver, disconnect_sender) = match mem::replace(&mut *self.state.lock(), MuxChannelState::Disconnected) {
+            MuxChannelState::Init { .. } => return Err(ChannelError::disconnected_by("cannot receive before sending sender")),
+            MuxChannelState::Disconnected => return Err(ChannelError::disconnected()),
+            MuxChannelState::WorkerReceiver {
+                id,
+                receiver,
+                disconnect_sender,
+            } => (true, id, receiver, disconnect_sender),
+            MuxChannelState::ClientReceiver {
+                id,
+                receiver,
+                disconnect_sender,
+            } => (false, id, receiver, disconnect_sender),
+            _ => unreachable!(),
+        };
+        match receiver.recv_deadline(deadline).await {
+            Ok(msg) => match msg {
+                MuxMessage::Value(v) => match postcard::from_bytes(&v) {
+                    Ok(v) => {
+                        *self.state.lock() = match worker {
+                            true => MuxChannelState::WorkerReceiver {
+                                id,
+                                receiver,
+                                disconnect_sender,
+                            },
+                            false => MuxChannelState::ClientReceiver {
+                                id,
+                                receiver,
+                                disconnect_sender,
+                            },
+                        };
+                        Ok(v)
+                    }
+                    Err(e) => Err(ChannelError::disconnected_by(e)),
+                },
+                MuxMessage::Disconnected => Err(ChannelError::disconnected()),
+            },
+            Err(e) => match e {
+                ChannelError::Timeout => {
+                    *self.state.lock() = match worker {
+                        true => MuxChannelState::WorkerReceiver {
+                            id,
+                            receiver,
+                            disconnect_sender,
+                        },
+                        false => MuxChannelState::ClientReceiver {
+                            id,
+                            receiver,
+                            disconnect_sender,
+                        },
+                    };
+                    Err(ChannelError::Timeout)
+                }
+                e => Err(e),
+            },
+        }
+    }
+
+    /// Block for an incoming value from the channel associated with this receiver.
+    pub fn recv_blocking(&mut self) -> Result<T, ChannelError> {
+        let (worker, id, receiver, disconnect_sender) = match mem::replace(&mut *self.state.lock(), MuxChannelState::Disconnected) {
+            MuxChannelState::Init { .. } => return Err(ChannelError::disconnected_by("cannot receive before sending sender")),
+            MuxChannelState::Disconnected => return Err(ChannelError::disconnected()),
+            MuxChannelState::WorkerReceiver {
+                id,
+                receiver,
+                disconnect_sender,
+            } => (true, id, receiver, disconnect_sender),
+            MuxChannelState::ClientReceiver {
+                id,
+                receiver,
+                disconnect_sender,
+            } => (false, id, receiver, disconnect_sender),
+            _ => unreachable!(),
+        };
+        match receiver.recv_blocking() {
+            Ok(msg) => match msg {
+                MuxMessage::Value(v) => match postcard::from_bytes(&v) {
+                    Ok(v) => {
+                        *self.state.lock() = match worker {
+                            true => MuxChannelState::WorkerReceiver {
+                                id,
+                                receiver,
+                                disconnect_sender,
+                            },
+                            false => MuxChannelState::ClientReceiver {
+                                id,
+                                receiver,
+                                disconnect_sender,
+                            },
+                        };
+                        Ok(v)
+                    }
+                    Err(e) => Err(ChannelError::disconnected_by(e)),
+                },
+                MuxMessage::Disconnected => Err(ChannelError::disconnected()),
+            },
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Block for an incoming value from the channel associated with this receiver.
+    ///
+    /// Returns an error if all senders have been dropped or the `deadline` is reached.
+    pub fn recv_deadline_blocking(&mut self, deadline: impl Into<Deadline>) -> Result<T, ChannelError> {
+        let (worker, id, receiver, disconnect_sender) = match mem::replace(&mut *self.state.lock(), MuxChannelState::Disconnected) {
+            MuxChannelState::Init { .. } => return Err(ChannelError::disconnected_by("cannot receive before sending sender")),
+            MuxChannelState::Disconnected => return Err(ChannelError::disconnected()),
+            MuxChannelState::WorkerReceiver {
+                id,
+                receiver,
+                disconnect_sender,
+            } => (true, id, receiver, disconnect_sender),
+            MuxChannelState::ClientReceiver {
+                id,
+                receiver,
+                disconnect_sender,
+            } => (false, id, receiver, disconnect_sender),
+            _ => unreachable!(),
+        };
+        match receiver.recv_deadline_blocking(deadline) {
+            Ok(msg) => match msg {
+                MuxMessage::Value(v) => match postcard::from_bytes(&v) {
+                    Ok(v) => {
+                        *self.state.lock() = match worker {
+                            true => MuxChannelState::WorkerReceiver {
+                                id,
+                                receiver,
+                                disconnect_sender,
+                            },
+                            false => MuxChannelState::ClientReceiver {
+                                id,
+                                receiver,
+                                disconnect_sender,
+                            },
+                        };
+                        Ok(v)
+                    }
+                    Err(e) => Err(ChannelError::disconnected_by(e)),
+                },
+                MuxMessage::Disconnected => Err(ChannelError::disconnected()),
+            },
+            Err(e) => match e {
+                ChannelError::Timeout => {
+                    *self.state.lock() = match worker {
+                        true => MuxChannelState::WorkerReceiver {
+                            id,
+                            receiver,
+                            disconnect_sender,
+                        },
+                        false => MuxChannelState::ClientReceiver {
+                            id,
+                            receiver,
+                            disconnect_sender,
+                        },
+                    };
+                    Err(ChannelError::Timeout)
+                }
+                e => Err(e),
+            },
+        }
+    }
+}
+impl<T: IpcValue> Drop for WorkerMuxReceiver<T> {
+    fn drop(&mut self) {
+        let mut s = self.state.lock();
+        match &*s {
+            MuxChannelState::Init { .. } => *s = MuxChannelState::Disconnected,
+            MuxChannelState::WorkerReceiver { id, disconnect_sender, .. }
+            | MuxChannelState::ClientReceiver { id, disconnect_sender, .. } => {
+                let _ = disconnect_sender.send(*id, MuxMessage::Disconnected);
+                *s = MuxChannelState::Disconnected;
+            }
+            _ => {}
+        }
     }
 }
