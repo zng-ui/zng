@@ -6,7 +6,12 @@ use std::{
     path::PathBuf,
     sync::Arc,
 };
-use zng_task::Progress;
+use zng_clone_move::async_clmv;
+use zng_task::{
+    Progress,
+    process::worker::{WorkerMuxReceiver, WorkerMuxSender},
+};
+use zng_unit::Factor;
 use zng_var::{Var, var};
 
 use zng_ext_config::{ConfigValue, RawConfigValue};
@@ -54,35 +59,94 @@ async fn worker_request(args: zng_task::process::worker::RequestArgs<Request>) -
             task_type_id,
             config,
             update,
+            mut cancel_receiver,
+            mut progress_sender,
         } => {
             let t = SETUP_SV.read().task_type(&task_type_id)?;
-            let progress = var(Progress::indeterminate()); // !!: TODO worker channel
+            let progress = var(Progress::indeterminate());
+            progress
+                .hook(move |a| {
+                    let p = a.value();
+                    progress_sender.send_blocking((p.fct(), p.msg().get())).is_ok()
+                })
+                .perm();
             let cancel = var(false);
+            zng_task::spawn(async_clmv!(cancel, {
+                if let Ok(true) = cancel_receiver.recv().await {
+                    cancel.set(true);
+                }
+            }));
             let output = (t.prepare_install_elevated)(config, update, progress, cancel.read_only()).await?;
             Ok(Response::PreparedInstall(output))
         }
-        Request::Install { task_type_id, data } => {
+        Request::Install {
+            task_type_id,
+            data,
+            mut progress_sender,
+        } => {
             let t = SETUP_SV.read().task_type(&task_type_id)?;
             let progress = var(Progress::indeterminate());
+            progress
+                .hook(move |a| {
+                    let p = a.value();
+                    progress_sender.send_blocking((p.fct(), p.msg().get())).is_ok()
+                })
+                .perm();
             let output = (t.install)(data, progress, true).await?;
             Ok(Response::Installed(output))
         }
-        Request::CancelInstall { task_type_id, data } => {
+        Request::CancelInstall {
+            task_type_id,
+            data,
+            mut progress_sender,
+        } => {
             let t = SETUP_SV.read().task_type(&task_type_id)?;
             let progress = var(Progress::indeterminate());
+            progress
+                .hook(move |a| {
+                    let p = a.value();
+                    progress_sender.send_blocking((p.fct(), p.msg().get())).is_ok()
+                })
+                .perm();
             (t.cancel_install)(data, progress, true).await?;
             Ok(Response::CancelledInstall)
         }
-        Request::ValidateUninstall { task_type_id, data } => {
+        Request::ValidateUninstall {
+            task_type_id,
+            data,
+            mut cancel_receiver,
+            mut progress_sender,
+        } => {
             let t = SETUP_SV.read().task_type(&task_type_id)?;
-            let progress = var(Progress::indeterminate());
             let cancel = var(false);
+            let progress = var(Progress::indeterminate());
+            progress
+                .hook(move |a| {
+                    let p = a.value();
+                    progress_sender.send_blocking((p.fct(), p.msg().get())).is_ok()
+                })
+                .perm();
+            zng_task::spawn(async_clmv!(cancel, {
+                if let Ok(true) = cancel_receiver.recv().await {
+                    cancel.set(true);
+                }
+            }));
             let output = ((t.validate_uninstall)(data, progress, cancel.read_only(), true)).await?;
             Ok(Response::ValidatedUninstall(output))
         }
-        Request::Uninstall { task_type_id, data } => {
+        Request::Uninstall {
+            task_type_id,
+            data,
+            mut progress_sender,
+        } => {
             let t = SETUP_SV.read().task_type(&task_type_id)?;
             let progress = var(Progress::indeterminate());
+            progress
+                .hook(move |a| {
+                    let p = a.value();
+                    progress_sender.send_blocking((p.fct(), p.msg().get())).is_ok()
+                })
+                .perm();
             (t.uninstall)(data, progress, true).await?;
             Ok(Response::Uninstalled)
         }
@@ -111,11 +175,29 @@ impl Client {
         progress: &Var<Progress>,
         cancel: &Var<bool>,
     ) -> impl Future<Output = Result<RawConfigValue, SetupTaskError>> + Send + 'static + use<> {
-        let _ = (progress, cancel); // !!: TODO
+        let (mut cancel_sender, cancel_receiver) = self.0.mux_channel();
+        let (progress_sender, mut progress_receiver) = self.0.mux_channel();
+        cancel
+            .hook(move |a| {
+                if *a.value() {
+                    let _ = cancel_sender.send_blocking(true);
+                    return false;
+                }
+                true
+            })
+            .perm();
+        zng_task::spawn(async_clmv!(progress, {
+            while let Ok((f, m)) = progress_receiver.recv().await {
+                progress.set(Progress::from_fct(f).with_msg(m));
+            }
+        }));
+
         let task = self.0.run(Request::PrepareInstall {
             task_type_id,
             config,
             update,
+            cancel_receiver,
+            progress_sender,
         });
         async move {
             let r = match task.await {
@@ -135,8 +217,17 @@ impl Client {
         data: RawConfigValue,
         progress: &Var<Progress>,
     ) -> impl Future<Output = Result<(), SetupTaskError>> + Send + 'static + use<> {
-        let _ = progress; // !!: TODO
-        let task = self.0.run(Request::CancelInstall { task_type_id, data });
+        let (progress_sender, mut progress_receiver) = self.0.mux_channel();
+        zng_task::spawn(async_clmv!(progress, {
+            while let Ok((f, m)) = progress_receiver.recv().await {
+                progress.set(Progress::from_fct(f).with_msg(m));
+            }
+        }));
+        let task = self.0.run(Request::CancelInstall {
+            task_type_id,
+            data,
+            progress_sender,
+        });
         async move {
             let r = match task.await {
                 Ok(r) => r,
@@ -155,8 +246,17 @@ impl Client {
         data: RawConfigValue,
         progress: &Var<Progress>,
     ) -> impl Future<Output = Result<RawConfigValue, InstallTaskError<RawConfigValue>>> + Send + 'static + use<> {
-        let _ = progress; // !!: TODO
-        let task = self.0.run(Request::Install { task_type_id, data });
+        let (progress_sender, mut progress_receiver) = self.0.mux_channel();
+        zng_task::spawn(async_clmv!(progress, {
+            while let Ok((f, m)) = progress_receiver.recv().await {
+                progress.set(Progress::from_fct(f).with_msg(m));
+            }
+        }));
+        let task = self.0.run(Request::Install {
+            task_type_id,
+            data,
+            progress_sender,
+        });
         async move {
             let r = match task.await {
                 Ok(r) => r,
@@ -193,8 +293,29 @@ impl Client {
         progress: &Var<Progress>,
         cancel: &Var<bool>,
     ) -> impl Future<Output = Result<RawConfigValue, SetupTaskError>> + Send + 'static + use<> {
-        let _ = (progress, cancel); // !!: TODO
-        let task = self.0.run(Request::ValidateUninstall { task_type_id, data });
+        let (mut cancel_sender, cancel_receiver) = self.0.mux_channel();
+        let (progress_sender, mut progress_receiver) = self.0.mux_channel();
+        cancel
+            .hook(move |a| {
+                if *a.value() {
+                    let _ = cancel_sender.send_blocking(true);
+                    return false;
+                }
+                true
+            })
+            .perm();
+        zng_task::spawn(async_clmv!(progress, {
+            while let Ok((f, m)) = progress_receiver.recv().await {
+                progress.set(Progress::from_fct(f).with_msg(m));
+            }
+        }));
+
+        let task = self.0.run(Request::ValidateUninstall {
+            task_type_id,
+            data,
+            progress_sender,
+            cancel_receiver,
+        });
         async move {
             let r = match task.await {
                 Ok(r) => r,
@@ -213,8 +334,17 @@ impl Client {
         data: RawConfigValue,
         progress: &Var<Progress>,
     ) -> impl Future<Output = Result<(), SetupTaskError>> + Send + 'static + use<> {
-        let _ = progress;
-        let task = self.0.run(Request::Uninstall { task_type_id, data });
+        let (progress_sender, mut progress_receiver) = self.0.mux_channel();
+        zng_task::spawn(async_clmv!(progress, {
+            while let Ok((f, m)) = progress_receiver.recv().await {
+                progress.set(Progress::from_fct(f).with_msg(m));
+            }
+        }));
+        let task = self.0.run(Request::Uninstall {
+            task_type_id,
+            data,
+            progress_sender,
+        });
         async move {
             let r = match task.await {
                 Ok(r) => r,
@@ -234,22 +364,29 @@ enum Request {
         task_type_id: TaskTypeId,
         config: RawConfigValue,
         update: Option<RawConfigValue>,
+        cancel_receiver: WorkerMuxReceiver<bool>,
+        progress_sender: WorkerMuxSender<(Factor, Txt)>,
     },
     Install {
         task_type_id: TaskTypeId,
         data: RawConfigValue,
+        progress_sender: WorkerMuxSender<(Factor, Txt)>,
     },
     CancelInstall {
         task_type_id: TaskTypeId,
         data: RawConfigValue,
+        progress_sender: WorkerMuxSender<(Factor, Txt)>,
     },
     ValidateUninstall {
         task_type_id: TaskTypeId,
         data: RawConfigValue,
+        cancel_receiver: WorkerMuxReceiver<bool>,
+        progress_sender: WorkerMuxSender<(Factor, Txt)>,
     },
     Uninstall {
         task_type_id: TaskTypeId,
         data: RawConfigValue,
+        progress_sender: WorkerMuxSender<(Factor, Txt)>,
     },
 }
 #[derive(Serialize, Deserialize)]
