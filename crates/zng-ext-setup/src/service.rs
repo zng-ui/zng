@@ -1,4 +1,5 @@
 #![allow(clippy::result_large_err)]
+#![cfg_attr(any(target_os = "android", target_arch = "wasm32"), allow(unused))]
 
 use core::fmt;
 use std::{
@@ -24,7 +25,7 @@ fn is_elevated() -> std::io::Result<bool> {
 
 use crate::{
     exit_code,
-    task::{SetupTask, SetupTaskError, SetupTaskType, TaskTypeId, elevated_worker},
+    task::{SetupTask, SetupTaskError, SetupTaskType, TaskTypeId},
 };
 
 /// Setup service.
@@ -238,6 +239,7 @@ impl SETUP {
         install_location.join("uninstall.bin")
     }
 
+    #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
     async fn spawn_elevated_worker(&self) -> Result<(), SetupTaskError> {
         let signal = {
             let sv = SETUP_SV.read();
@@ -271,7 +273,7 @@ impl SETUP {
                 return Box::pin(SETUP.spawn_elevated_worker()).await;
             }
 
-            let (state, result) = match elevated_worker::app_spawn().await {
+            let (state, result) = match crate::task::elevated_worker::app_spawn().await {
                 Ok(w) => (ElevatedWorkerState::Running(w), Ok(())),
                 Err(e) => {
                     let e = SetupTaskError::io(std::env::current_exe().unwrap_or_default(), e);
@@ -287,7 +289,8 @@ impl SETUP {
         }
     }
 
-    async fn with_elevated_worker<R>(&self, f: impl FnOnce(&mut elevated_worker::Client) -> R) -> Result<R, SetupTaskError> {
+    #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+    async fn with_elevated_worker<R>(&self, f: impl FnOnce(&mut crate::task::elevated_worker::Client) -> R) -> Result<R, SetupTaskError> {
         self.spawn_elevated_worker().await?;
         match &mut SETUP_SV.write().elevated_worker {
             ElevatedWorkerState::Running(c) => Ok(f(c)),
@@ -298,11 +301,12 @@ impl SETUP {
 
 type SetupOp = Pin<Box<dyn Future<Output = ()> + Send>>;
 
+#[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
 enum ElevatedWorkerState {
     None,
     Spawning(zng_task::SignalOnce),
     SpawnError(SetupTaskError),
-    Running(elevated_worker::Client),
+    Running(crate::task::elevated_worker::Client),
 }
 
 pub(crate) struct Setup {
@@ -310,6 +314,7 @@ pub(crate) struct Setup {
     queue: SyncView<VecDeque<SetupOp>>,
     status: Var<SetupStatus>,
     cancel: Var<bool>,
+    #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
     elevated_worker: ElevatedWorkerState,
 }
 app_local! {
@@ -324,6 +329,7 @@ app_local! {
         queue: SyncView::default(),
         status: var(SetupStatus::Idle),
         cancel: var(false),
+        #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
         elevated_worker: ElevatedWorkerState::None,
     };
 }
@@ -936,10 +942,16 @@ async fn prepare_install(config: InstallConfig, update: Option<UninstallConfig>)
         .iter()
         .map(|(t, c)| !is_elevated && (t.hint_install_elevates)(c))
         .collect();
-    if task_elevate.contains(&true)
-        && let Err(e) = SETUP.spawn_elevated_worker().await
-    {
-        return Err(SetupError::op_error(e, SetupErrorState::Canceled));
+    if task_elevate.contains(&true) {
+        #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+        if let Err(e) = SETUP.spawn_elevated_worker().await {
+            return Err(SetupError::op_error(e, SetupErrorState::Canceled));
+        }
+        #[cfg(any(target_os = "android", target_arch = "wasm32"))]
+        return Err(SetupError::op_error(
+            SetupTaskError::other("cannot elevate in Android or WASM"),
+            SetupErrorState::Canceled,
+        ));
     }
 
     let mut prepared_cfg: Vec<RawConfigValue> = Vec::with_capacity(tasks_len);
@@ -997,14 +1009,19 @@ async fn prepare_install(config: InstallConfig, update: Option<UninstallConfig>)
         // run task
         let r = loop {
             if *run_elevated {
-                let cfg = (task_ty.ser_prepare_install)(cfg);
-                let r = SETUP
-                    .with_elevated_worker(|c| c.prepare_install(id.0.clone(), cfg, uninstall_data, &task_progress, &cancel))
-                    .await;
-                break match r {
-                    Ok(r) => r.await,
-                    Err(e) => Err(e),
-                };
+                #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+                {
+                    let cfg = (task_ty.ser_prepare_install)(cfg);
+                    let r = SETUP
+                        .with_elevated_worker(|c| c.prepare_install(id.0.clone(), cfg, uninstall_data, &task_progress, &cancel))
+                        .await;
+                    break match r {
+                        Ok(r) => r.await,
+                        Err(e) => Err(e),
+                    };
+                }
+                #[cfg(any(target_os = "android", target_arch = "wasm32"))]
+                unreachable!();
             } else {
                 let r = (task_ty.prepare_install)(
                     &*cfg,
@@ -1124,10 +1141,15 @@ async fn cancel_prepared(config: PreparedInstallConfig) -> Result<(), SetupError
                 let mut elevate = !is_elevated && elevated;
                 loop {
                     if elevate {
-                        let r = SETUP
-                            .with_elevated_worker(|c| c.cancel_prepared(id.0.clone(), cfg, &task_progress))
-                            .await;
-                        break r.err();
+                        #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+                        {
+                            let r = SETUP
+                                .with_elevated_worker(|c| c.cancel_prepared(id.0.clone(), cfg, &task_progress))
+                                .await;
+                            break r.err();
+                        }
+                        #[cfg(any(target_os = "android", target_arch = "wasm32"))]
+                        unreachable!()
                     } else {
                         let r = (task_ty.cancel_install)(cfg.clone(), task_progress.clone(), is_elevated).await;
                         if let Err(SetupTaskError::RetryElevated) = r
@@ -1183,6 +1205,7 @@ async fn commit_install(config: PreparedInstallConfig) -> Result<UninstallConfig
     if !is_elevated && elevated.contains(&true) {
         // in case the prepare_install did not just happened, so the user is still prompted
         // before start.
+        #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
         let _ = SETUP.spawn_elevated_worker().await;
     }
 
@@ -1217,27 +1240,32 @@ async fn commit_install(config: PreparedInstallConfig) -> Result<UninstallConfig
         let mut error = None;
         loop {
             if !is_elevated && *elevated {
-                let r = SETUP.with_elevated_worker(|c| c.install(id.0.clone(), cfg, &task_progress)).await;
-                match r {
-                    Ok(r) => match r.await {
-                        Ok(c) => {
-                            uninstall_cfg.push(c);
-                        }
-                        Err(e) => {
-                            error = Some(e.error);
-                            if let Some(d) = e.clean_data {
-                                uninstall_cfg.push(d);
-                            } else {
-                                err_no_clean.push((i, id.0.clone(), id.1.clone()));
+                #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+                {
+                    let r = SETUP.with_elevated_worker(|c| c.install(id.0.clone(), cfg, &task_progress)).await;
+                    match r {
+                        Ok(r) => match r.await {
+                            Ok(c) => {
+                                uninstall_cfg.push(c);
                             }
+                            Err(e) => {
+                                error = Some(e.error);
+                                if let Some(d) = e.clean_data {
+                                    uninstall_cfg.push(d);
+                                } else {
+                                    err_no_clean.push((i, id.0.clone(), id.1.clone()));
+                                }
+                            }
+                        },
+                        Err(e) => {
+                            error = Some(e);
+                            err_no_clean.push((i, id.0.clone(), id.1.clone()));
                         }
-                    },
-                    Err(e) => {
-                        error = Some(e);
-                        err_no_clean.push((i, id.0.clone(), id.1.clone()));
                     }
+                    break;
                 }
-                break;
+                #[cfg(any(target_os = "android", target_arch = "wasm32"))]
+                unreachable!();
             } else {
                 let task_ty = SETUP_SV.read().task_type(&id.0);
                 match task_ty {
@@ -1247,6 +1275,7 @@ async fn commit_install(config: PreparedInstallConfig) -> Result<UninstallConfig
                             break;
                         }
                         Err(e) => {
+                            #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
                             if let SetupTaskError::RetryElevated = &e.error
                                 && !is_elevated
                             {
@@ -1416,14 +1445,20 @@ async fn uninstall(config: UninstallConfig) -> Result<(), SetupError> {
         let mut error = None;
         loop {
             if elevated && !is_elevated {
-                let r = SETUP.with_elevated_worker(|c| c.uninstall(id.0.clone(), cfg, &task_progress)).await;
-                match r {
-                    Ok(r) => error = r.await.err(),
-                    Err(e) => error = Some(SetupTaskError::other(e)),
+                #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+                {
+                    let r = SETUP.with_elevated_worker(|c| c.uninstall(id.0.clone(), cfg, &task_progress)).await;
+                    match r {
+                        Ok(r) => error = r.await.err(),
+                        Err(e) => error = Some(SetupTaskError::other(e)),
+                    }
                 }
+                #[cfg(any(target_os = "android", target_arch = "wasm32"))]
+                unreachable!();
             } else {
                 let r = (task_ty.uninstall)(cfg.clone(), task_progress.clone(), is_elevated).await;
                 if let Err(e) = r {
+                    #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
                     if let SetupTaskError::RetryElevated = &e
                         && !is_elevated
                     {
@@ -1490,11 +1525,16 @@ async fn validate_uninstall(config: UninstallConfig) -> Result<UninstallConfig, 
         Ok(b) => b,
         Err(e) => return Err(SetupError::op_error(SetupTaskError::other(e), SetupErrorState::Canceled)),
     };
-    if !is_elevated
-        && elevated.contains(&true)
-        && let Err(e) = SETUP.spawn_elevated_worker().await
-    {
-        return Err(SetupError::op_error(e, SetupErrorState::Canceled));
+    if !is_elevated && elevated.contains(&true) {
+        #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+        if let Err(e) = SETUP.spawn_elevated_worker().await {
+            return Err(SetupError::op_error(e, SetupErrorState::Canceled));
+        }
+        #[cfg(any(target_os = "android", target_arch = "wasm32"))]
+        return Err(SetupError::op_error(
+            SetupTaskError::other("cannot elevate in Android or WASM"),
+            SetupErrorState::Canceled,
+        ));
     }
 
     let empty_cfg = RawConfigValue::serialize(()).unwrap();
@@ -1528,23 +1568,28 @@ async fn validate_uninstall(config: UninstallConfig) -> Result<UninstallConfig, 
         let mut error = None;
         loop {
             if *elevated && !is_elevated {
-                let r = SETUP
-                    .with_elevated_worker(|c| {
-                        c.validate_uninstall(id.0.clone(), std::mem::replace(cfg, empty_cfg.clone()), &task_progress, &cancel)
-                    })
-                    .await;
-                match r {
-                    Ok(r) => match r.await {
-                        Ok(c) => {
-                            *cfg = c;
-                        }
-                        Err(e) => {
-                            error = Some(e);
-                        }
-                    },
-                    Err(e) => error = Some(e),
+                #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+                {
+                    let r = SETUP
+                        .with_elevated_worker(|c| {
+                            c.validate_uninstall(id.0.clone(), std::mem::replace(cfg, empty_cfg.clone()), &task_progress, &cancel)
+                        })
+                        .await;
+                    match r {
+                        Ok(r) => match r.await {
+                            Ok(c) => {
+                                *cfg = c;
+                            }
+                            Err(e) => {
+                                error = Some(e);
+                            }
+                        },
+                        Err(e) => error = Some(e),
+                    }
+                    break;
                 }
-                break;
+                #[cfg(any(target_os = "android", target_arch = "wasm32"))]
+                unreachable!();
             } else {
                 let task_ty = SETUP_SV.read().task_type(&id.0);
                 match task_ty {
@@ -1554,6 +1599,7 @@ async fn validate_uninstall(config: UninstallConfig) -> Result<UninstallConfig, 
                                 *cfg = c;
                             }
                             Err(e) => {
+                                #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
                                 if let SetupTaskError::RetryElevated = &e
                                     && !is_elevated
                                 {

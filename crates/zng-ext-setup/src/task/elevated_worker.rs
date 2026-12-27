@@ -1,5 +1,3 @@
-#![cfg_attr(any(target_os = "android", target_arch = "wasm32"), allow(unused))]
-
 use serde::*;
 use std::{
     io::{self, ErrorKind},
@@ -24,23 +22,8 @@ use crate::{
 
 const WORKER_NAME: &str = "zng-ext-setup-elevated-worker";
 
-#[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
 pub(crate) struct Client(zng_task::process::worker::WorkerClient<Request, Result<Response, ElevatedSetupTaskError>>);
-#[cfg(any(target_os = "android", target_arch = "wasm32"))]
-pub(crate) struct Client(DummyClient);
-#[cfg(any(target_os = "android", target_arch = "wasm32"))]
-struct DummyClient;
-#[cfg(any(target_os = "android", target_arch = "wasm32"))]
-impl DummyClient {
-    pub fn run(
-        &mut self,
-        input: Request,
-    ) -> std::pin::Pin<Box<dyn Future<Output = Result<Result<Response, ElevatedSetupTaskError>, SetupTaskError>> + Send + 'static>> {
-        unimplemented!()
-    }
-}
 
-#[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
 zng_env::on_process_start!(|args| {
     if args.yield_count == 0 {
         return args.yield_once();
@@ -52,7 +35,6 @@ zng_env::on_process_start!(|args| {
     }
 });
 
-#[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
 async fn worker_request(args: zng_task::process::worker::RequestArgs<Request>) -> Result<Response, ElevatedSetupTaskError> {
     match args.request {
         Request::PrepareInstall {
@@ -153,17 +135,9 @@ async fn worker_request(args: zng_task::process::worker::RequestArgs<Request>) -
     }
 }
 
-#[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
 pub async fn app_spawn() -> std::io::Result<Client> {
     let w = zng_task::process::worker::Worker::new().elevate().spawn(WORKER_NAME).await?;
     Ok(Client(w))
-}
-#[cfg(any(target_os = "android", target_arch = "wasm32"))]
-pub async fn app_spawn() -> std::io::Result<Client> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::PermissionDenied,
-        "elevated worker not implemented in this platform",
-    ))
 }
 
 impl Client {
