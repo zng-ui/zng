@@ -178,6 +178,9 @@ impl SETUP {
     pub fn uninstall_load_elevates(&self, install_location: std::path::PathBuf) -> ResponseVar<bool> {
         zng_task::respond(async move {
             let uninstall_file = SETUP.default_su_path(&install_location);
+            if crate::task::hint_path_requires_elevation(&uninstall_file).unwrap_or(false) {
+                return true;
+            }
             if let Ok(cfg) = UninstallConfig::load(uninstall_file).await {
                 return cfg.requires_elevation();
             }
@@ -1432,32 +1435,54 @@ async fn uninstall_load(install_location: std::path::PathBuf) -> Result<(), Setu
         }
     };
 
+    let cleanup_elevated = crate::task::hint_path_requires_elevation(&uninstall_file).unwrap_or(false);
+    if cleanup_elevated && let Err(e) = SETUP.spawn_elevated_worker().await {
+        return Err(SetupError::op_error(e, SetupErrorState::Canceled));
+    }
+
     tracing::info!("uninstall_load from `{}`", uninstall_file.display());
 
     match uninstall(data).await {
         Ok(()) => {
-            use std::io::ErrorKind;
-            if let Err(e) = zng_task::fs::remove_file(&uninstall_file).await
-                && !matches!(e.kind(), ErrorKind::NotFound)
-            {
-                tracing::error!("cannot remove `{}`, {e}", uninstall_file.display());
-                return Err(SetupError::op_error(
-                    SetupTaskError::io(uninstall_file, e),
-                    SetupErrorState::PartialUninstall,
-                ));
-            }
+            if cleanup_elevated {
+                let worker_r = SETUP.with_elevated_worker(|c| c.cleanup_uninstall(uninstall_file.clone())).await;
+                match worker_r {
+                    Ok(r) => {
+                        if let Err(e) = r.await {
+                            tracing::error!("cannot remove `{}` (elevated), {e}", uninstall_file.display());
+                            return Err(SetupError::op_error(e, SetupErrorState::PartialUninstall));
+                        }
+                    }
+                    Err(e) => {
+                        tracing::error!("cannot run elevated worker to cleanup uninstaller data, {e}");
+                        return Err(SetupError::op_error(e, SetupErrorState::PartialUninstall));
+                    }
+                }
+                Ok(())
+            } else {
+                use std::io::ErrorKind;
+                if let Err(e) = zng_task::fs::remove_file(&uninstall_file).await
+                    && !matches!(e.kind(), ErrorKind::NotFound)
+                {
+                    tracing::error!("cannot remove `{}`, {e}", uninstall_file.display());
+                    return Err(SetupError::op_error(
+                        SetupTaskError::io(uninstall_file, e),
+                        SetupErrorState::PartialUninstall,
+                    ));
+                }
 
-            if let Err(e) = zng_task::fs::remove_dir(&install_location).await
-                && !matches!(e.kind(), ErrorKind::NotFound | ErrorKind::DirectoryNotEmpty)
-            {
-                tracing::error!("cannot remove empty `{}`, {e}", install_location.display());
-                return Err(SetupError::op_error(
-                    SetupTaskError::io(install_location, e),
-                    SetupErrorState::PartialUninstall,
-                ));
-            }
+                if let Err(e) = zng_task::fs::remove_dir(&install_location).await
+                    && !matches!(e.kind(), ErrorKind::NotFound | ErrorKind::DirectoryNotEmpty)
+                {
+                    tracing::error!("cannot remove empty `{}`, {e}", install_location.display());
+                    return Err(SetupError::op_error(
+                        SetupTaskError::io(install_location, e),
+                        SetupErrorState::PartialUninstall,
+                    ));
+                }
 
-            Ok(())
+                Ok(())
+            }
         }
         e => e,
     }
