@@ -4,8 +4,16 @@
 //!
 //! See [`SetupTask`] docs for a description of the steps an install or uninstall task runs.
 
+#[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
 pub(crate) mod elevated_worker;
+#[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
 pub use elevated_worker::hint_path_requires_elevation;
+/// Always `false` in Android and WASM.
+#[cfg(any(target_os = "android", target_arch = "wasm32"))]
+pub fn hint_path_requires_elevation(path: &std::path::Path) -> std::io::Result<bool> {
+    let _ = path;
+    Ok(false)
+}
 
 mod extract_tar;
 pub use extract_tar::{ExtractTar, ExtractTarConfig};
