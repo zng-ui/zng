@@ -895,6 +895,7 @@ async fn install_save(config: InstallConfig, update: Option<UninstallConfig>) ->
     };
     let uninstall_file = SETUP.default_su_path(&install_path);
     let save_elevated = crate::task::hint_path_requires_elevation(&uninstall_file).unwrap_or(false);
+    #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
     if save_elevated && let Err(e) = SETUP.spawn_elevated_worker().await {
         return Err(SetupError::op_error(e, SetupErrorState::Canceled));
     }
@@ -912,13 +913,26 @@ async fn install_save(config: InstallConfig, update: Option<UninstallConfig>) ->
     };
 
     if save_elevated {
-        let worker_r = SETUP
-            .with_elevated_worker(|c| c.save_uninstall(uninstall.clone(), uninstall_file.clone()))
-            .await;
-        match worker_r {
-            Ok(sr) => {
-                if let Err(e) = sr.await {
-                    tracing::error!("cannot save uninstall data task (elevated), {e}");
+        #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+        {
+            let worker_r = SETUP
+                .with_elevated_worker(|c| c.save_uninstall(uninstall.clone(), uninstall_file.clone()))
+                .await;
+            match worker_r {
+                Ok(sr) => {
+                    if let Err(e) = sr.await {
+                        tracing::error!("cannot save uninstall data task (elevated), {e}");
+                        if let Err(re) = &mut r {
+                            if let Some(re) = &mut re.op_error {
+                                re.extend(e);
+                            } else {
+                                re.op_error = Some(e);
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::error!("cannot run elevated worker to save uninstall data, {e}");
                     if let Err(re) = &mut r {
                         if let Some(re) = &mut re.op_error {
                             re.extend(e);
@@ -928,17 +942,10 @@ async fn install_save(config: InstallConfig, update: Option<UninstallConfig>) ->
                     }
                 }
             }
-            Err(e) => {
-                tracing::error!("cannot run elevated worker to save uninstall data, {e}");
-                if let Err(re) = &mut r {
-                    if let Some(re) = &mut re.op_error {
-                        re.extend(e);
-                    } else {
-                        re.op_error = Some(e);
-                    }
-                }
-            }
         }
+
+        #[cfg(any(target_os = "android", target_arch = "wasm32"))]
+        unreachable!();
     } else if let Err(e) = uninstall.clone().save(uninstall_file.clone()).await {
         tracing::error!("cannot save uninstall data, {e}");
         if let Err(re) = &mut r {
@@ -1436,6 +1443,8 @@ async fn uninstall_load(install_location: std::path::PathBuf) -> Result<(), Setu
     };
 
     let cleanup_elevated = crate::task::hint_path_requires_elevation(&uninstall_file).unwrap_or(false);
+
+    #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
     if cleanup_elevated && let Err(e) = SETUP.spawn_elevated_worker().await {
         return Err(SetupError::op_error(e, SetupErrorState::Canceled));
     }
@@ -1445,20 +1454,26 @@ async fn uninstall_load(install_location: std::path::PathBuf) -> Result<(), Setu
     match uninstall(data).await {
         Ok(()) => {
             if cleanup_elevated {
-                let worker_r = SETUP.with_elevated_worker(|c| c.cleanup_uninstall(uninstall_file.clone())).await;
-                match worker_r {
-                    Ok(r) => {
-                        if let Err(e) = r.await {
-                            tracing::error!("cannot remove `{}` (elevated), {e}", uninstall_file.display());
+                #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+                {
+                    let worker_r = SETUP.with_elevated_worker(|c| c.cleanup_uninstall(uninstall_file.clone())).await;
+                    match worker_r {
+                        Ok(r) => {
+                            if let Err(e) = r.await {
+                                tracing::error!("cannot remove `{}` (elevated), {e}", uninstall_file.display());
+                                return Err(SetupError::op_error(e, SetupErrorState::PartialUninstall));
+                            }
+                        }
+                        Err(e) => {
+                            tracing::error!("cannot run elevated worker to cleanup uninstaller data, {e}");
                             return Err(SetupError::op_error(e, SetupErrorState::PartialUninstall));
                         }
                     }
-                    Err(e) => {
-                        tracing::error!("cannot run elevated worker to cleanup uninstaller data, {e}");
-                        return Err(SetupError::op_error(e, SetupErrorState::PartialUninstall));
-                    }
+                    Ok(())
                 }
-                Ok(())
+
+                #[cfg(any(target_os = "android", target_arch = "wasm32"))]
+                unreachable!();
             } else {
                 use std::io::ErrorKind;
                 if let Err(e) = zng_task::fs::remove_file(&uninstall_file).await
