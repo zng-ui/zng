@@ -4,6 +4,7 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+* Add `SETUP::{install_elevates, uninstall_elevates}` hints for UI indicators.
 
 ## 0.27.1
 

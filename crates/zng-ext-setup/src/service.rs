@@ -38,6 +38,21 @@ use crate::{
 pub struct SETUP;
 
 impl SETUP {
+    /// Gets if (prepare_)install operations will request elevation (admin/root rights) before starting.
+    ///
+    /// Note that custom tasks may request elevation mid operation too, that is not covered by this method,
+    /// but generally tasks will [hint] the requirement before they start.
+    ///
+    /// [hint]: SetupTask::hint_install_elevates
+    pub fn install_elevates(&self, config: &InstallConfig) -> bool {
+        for (t, c) in &config.cfg {
+            if (t.hint_install_elevates)(c) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Enqueue a new install operation for .
     ///
     /// Thill will [`install`] and [`save`] uninstall data to an standard path.
@@ -144,6 +159,30 @@ impl SETUP {
             SETUP_SV.write().run(async move { commit_install(config).await }, r);
         });
         rsp
+    }
+
+    /// Gets if (validate_)uninstall operations will request elevation (admin/root rights) before starting.
+    ///
+    /// Note that custom tasks may request elevation mid operation too, that is not covered by this method,
+    /// but generally tasks that [elevated] during install will need it during uninstall.
+    ///
+    /// [elevated]: UninstallConfig::requires_elevation
+    pub fn uninstall_elevates(&self, config: &UninstallConfig) -> bool {
+        config.requires_elevation()
+    }
+
+    /// Gets if [`uninstall_load`] will require elevation when uninstalling from the given path.
+    ///
+    /// [`uninstall_load`]: Self::uninstall_load
+    #[cfg(feature = "save")]
+    pub fn uninstall_load_elevates(&self, install_location: std::path::PathBuf) -> ResponseVar<bool> {
+        zng_task::respond(async move {
+            let uninstall_file = SETUP.default_su_path(&install_location);
+            if let Ok(cfg) = UninstallConfig::load(uninstall_file).await {
+                return cfg.requires_elevation();
+            }
+            false
+        })
     }
 
     /// Enqueue a new [`load`] of [`default_su_path`] followed by an [`uninstall`] operation.
