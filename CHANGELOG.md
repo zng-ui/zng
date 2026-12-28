@@ -4,6 +4,9 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+
+## 0.27.1
+
 * Fix elevated setup not updating progress indicator.
 * Add `is_disconnected` and `is_full` methods for `zng::task::channel::{Sender, Receiver}`.
 * Add `WorkerClient::mux_channel` for lightweight multiplexing channels with worker processes.
