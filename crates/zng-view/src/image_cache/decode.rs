@@ -520,8 +520,13 @@ impl ImageCache {
     }
 
     #[cfg(feature = "_image_any")]
-    pub(super) fn decode_image(buf: &mut IpcReadBlocking, format: ContainerFormat, entry: usize) -> image::ImageResult<IpcDynamicImage> {
-        IpcDynamicImage::decode(buf, format, entry)
+    pub(super) fn decode_image(
+        buf: &mut IpcReadBlocking,
+        format: ContainerFormat,
+        entry: usize,
+        downscale: Option<PxSize>,
+    ) -> image::ImageResult<IpcDynamicImage> {
+        IpcDynamicImage::decode(buf, format, entry, downscale)
     }
 
     pub(super) fn convert_decoded(

@@ -4,6 +4,7 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+* Implement scaled decoding for JPEG with downscale target size.
 * Fix `SETUP::install_save` and `uninstall_load` error when targeting elevated path.
 * Add `SETUP::{install_elevates, uninstall_elevates}` hints for UI indicators.
 
