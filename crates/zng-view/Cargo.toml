@@ -86,7 +86,7 @@ image_tiff = ["_image_any", "image/tiff", "dep:tiff"]
 # Enable WEBP image decoder.
 image_webp = ["_image_any", "image/webp"]
 # Enable AVIF image decoder and encoder.
-image_avif = ["_image_any", "dep:oxideav-avif", "dep:oxideav-av1", "dep:oxideav-core"]
+image_avif = ["_image_any", "dep:oxideav-avif"]
 
 # Internal feature. If any image format feature is enabled.
 _image_any = ["dep:kamadak-exif", "dep:lcms2"]
@@ -199,9 +199,7 @@ png = { version = "0.18.0", default-features = false, optional = true }
 tiff = { version = "0.11.3", default-features = false, optional = true, features = ["lzw"] }
 
 # pinned versions to avoid compilation error
-oxideav-avif = { version = "=0.0.18", default-features = false, features = ["registry"], optional = true }
-oxideav-av1 = { version = "=0.1.24", default-features = false, optional = true }
-oxideav-core = { version = "=0.1.43", default-features = false, optional = true }
+oxideav-avif = { version = "0.0.22", default-features = false, features = ["registry"], optional = true }
 
 rodio = { version = "0.23", default-features = false, features = ["playback", "tracing"], optional = true }
 # matches `rodio` dependency version
