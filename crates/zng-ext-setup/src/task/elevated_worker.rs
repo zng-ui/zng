@@ -16,7 +16,7 @@ use zng_ext_config::{ConfigValue, RawConfigValue};
 use zng_txt::{ToTxt, Txt};
 
 use crate::{
-    SETUP_SV,
+    SETUP_SV, UninstallConfig,
     task::{InstallTaskError, SetupTaskError, TaskTypeId},
 };
 
@@ -131,6 +131,12 @@ async fn worker_request(args: zng_task::process::worker::RequestArgs<Request>) -
                 .perm();
             (t.uninstall)(data, progress, true).await?;
             Ok(Response::Uninstalled)
+        }
+        Request::SaveUninstall { data, file } => {
+            if let Err(e) = data.save(file.clone()).await {
+                Err(SetupTaskError::io(file, e))?;
+            }
+            Ok(Response::SavedUninstall)
         }
     }
 }
@@ -260,6 +266,24 @@ impl Client {
         }
     }
 
+    pub(crate) fn save_uninstall(
+        &mut self,
+        data: UninstallConfig,
+        file: PathBuf,
+    ) -> impl Future<Output = Result<(), SetupTaskError>> + Send + 'static + use<> {
+        let task = self.0.run(Request::SaveUninstall { data, file });
+        async move {
+            let r = match task.await {
+                Ok(r) => r,
+                Err(e) => return Err(SetupTaskError::other(e)),
+            };
+            match r? {
+                Response::SavedUninstall => Ok(()),
+                _ => unreachable!(),
+            }
+        }
+    }
+
     pub(crate) fn validate_uninstall(
         &mut self,
         task_type_id: TaskTypeId,
@@ -362,6 +386,10 @@ enum Request {
         data: RawConfigValue,
         progress_sender: WorkerMuxSender<(Factor, Txt)>,
     },
+    SaveUninstall {
+        data: UninstallConfig,
+        file: PathBuf,
+    },
 }
 #[derive(Serialize, Deserialize)]
 enum Response {
@@ -370,6 +398,7 @@ enum Response {
     CancelledInstall,
     ValidatedUninstall(RawConfigValue),
     Uninstalled,
+    SavedUninstall,
 }
 
 #[derive(Serialize, Deserialize)]

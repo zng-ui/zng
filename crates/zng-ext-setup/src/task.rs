@@ -342,6 +342,32 @@ impl SetupTaskError {
             }
         }
     }
+
+    /// Add all errors in `e` to the current error.
+    pub fn extend(&mut self, e: SetupTaskError) {
+        match e {
+            SetupTaskError::Io(io_errors) => match &mut *self {
+                SetupTaskError::Io(errors) => errors.extend(io_errors),
+                SetupTaskError::Other(errors) => errors.push(Arc::new(Self::Io(io_errors))),
+                e => {
+                    *self = Self::Other(vec![
+                        Arc::new(std::mem::replace(e, Self::Io(vec![]))),
+                        Arc::new(Self::Io(io_errors)),
+                    ]);
+                }
+            },
+            SetupTaskError::Other(mut other_errors) => match &mut *self {
+                SetupTaskError::Other(errors) => errors.extend(other_errors),
+                e => {
+                    other_errors.insert(0, Arc::new(std::mem::replace(e, Self::Io(vec![]))));
+                    *e = Self::Other(other_errors);
+                }
+            },
+            e => {
+                self.push_other(e);
+            }
+        }
+    }
 }
 /// Inner errors only compare `Arc` pointer.
 impl PartialEq for SetupTaskError {

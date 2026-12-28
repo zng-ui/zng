@@ -891,6 +891,10 @@ async fn install_save(config: InstallConfig, update: Option<UninstallConfig>) ->
         }
     };
     let uninstall_file = SETUP.default_su_path(&install_path);
+    let save_elevated = crate::task::hint_path_requires_elevation(&uninstall_file).unwrap_or(false);
+    if save_elevated && let Err(e) = SETUP.spawn_elevated_worker().await {
+        return Err(SetupError::op_error(e, SetupErrorState::Canceled));
+    }
 
     tracing::info!("install_save to `{}`", uninstall_file.display());
 
@@ -904,7 +908,35 @@ async fn install_save(config: InstallConfig, update: Option<UninstallConfig>) ->
         },
     };
 
-    if let Err(e) = uninstall.clone().save(uninstall_file.clone()).await {
+    if save_elevated {
+        let worker_r = SETUP
+            .with_elevated_worker(|c| c.save_uninstall(uninstall.clone(), uninstall_file.clone()))
+            .await;
+        match worker_r {
+            Ok(sr) => {
+                if let Err(e) = sr.await {
+                    tracing::error!("cannot save uninstall data task (elevated), {e}");
+                    if let Err(re) = &mut r {
+                        if let Some(re) = &mut re.op_error {
+                            re.extend(e);
+                        } else {
+                            re.op_error = Some(e);
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::error!("cannot run elevated worker to save uninstall data, {e}");
+                if let Err(re) = &mut r {
+                    if let Some(re) = &mut re.op_error {
+                        re.extend(e);
+                    } else {
+                        re.op_error = Some(e);
+                    }
+                }
+            }
+        }
+    } else if let Err(e) = uninstall.clone().save(uninstall_file.clone()).await {
         tracing::error!("cannot save uninstall data, {e}");
         if let Err(re) = &mut r {
             std::debug_assert_matches!(&re.state, SetupErrorState::PartialInstall { .. });
