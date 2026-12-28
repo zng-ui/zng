@@ -16,7 +16,7 @@ use zng_ext_config::{ConfigValue, RawConfigValue};
 use zng_txt::{ToTxt, Txt};
 
 use crate::{
-    SETUP_SV, UninstallConfig,
+    SETUP_SV,
     task::{InstallTaskError, SetupTaskError, TaskTypeId},
 };
 
@@ -132,12 +132,14 @@ async fn worker_request(args: zng_task::process::worker::RequestArgs<Request>) -
             (t.uninstall)(data, progress, true).await?;
             Ok(Response::Uninstalled)
         }
+        #[cfg(feature = "save")]
         Request::SaveUninstall { data, file } => {
             if let Err(e) = data.save(file.clone()).await {
                 Err(SetupTaskError::io(file, e))?;
             }
             Ok(Response::SavedUninstall)
         }
+        #[cfg(feature = "save")]
         Request::CleanupUninstall { file } => {
             if let Err(e) = zng_task::fs::remove_file(&file).await
                 && !matches!(e.kind(), ErrorKind::NotFound)
@@ -281,9 +283,10 @@ impl Client {
         }
     }
 
+    #[cfg(feature = "save")]
     pub(crate) fn save_uninstall(
         &mut self,
-        data: UninstallConfig,
+        data: crate::UninstallConfig,
         file: PathBuf,
     ) -> impl Future<Output = Result<(), SetupTaskError>> + Send + 'static + use<> {
         let task = self.0.run(Request::SaveUninstall { data, file });
@@ -299,6 +302,7 @@ impl Client {
         }
     }
 
+    #[cfg(feature = "save")]
     pub(crate) fn cleanup_uninstall(&mut self, file: PathBuf) -> impl Future<Output = Result<(), SetupTaskError>> + Send + 'static + use<> {
         let task = self.0.run(Request::CleanupUninstall { file });
         async move {
@@ -415,13 +419,10 @@ enum Request {
         data: RawConfigValue,
         progress_sender: WorkerMuxSender<(Factor, Txt)>,
     },
-    SaveUninstall {
-        data: UninstallConfig,
-        file: PathBuf,
-    },
-    CleanupUninstall {
-        file: PathBuf,
-    },
+    #[cfg(feature = "save")]
+    SaveUninstall { data: crate::UninstallConfig, file: PathBuf },
+    #[cfg(feature = "save")]
+    CleanupUninstall { file: PathBuf },
 }
 #[derive(Serialize, Deserialize)]
 enum Response {

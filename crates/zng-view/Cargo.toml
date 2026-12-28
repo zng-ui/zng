@@ -72,7 +72,7 @@ image_ico = ["_image_any", "image/ico", "dep:ico"]
 # Enable CUR image decoder and encoder.
 image_cur = ["_image_any", "image/ico", "dep:ico"]
 # Enable JPEG image decoder and encoder.
-image_jpeg = ["_image_any", "image/jpeg"]
+image_jpeg = ["_image_any", "image/jpeg", "dep:zune-jpeg"]
 # Enable PNG image decoder and encoder.
 image_png = ["_image_any", "image/png", "dep:png"]
 # Enable PNM image decoder and encoder.
@@ -188,6 +188,7 @@ glutin = { version = "0.32", default-features = false, features = ["egl", "glx",
 raw-window-handle = { version = "0.6", default-features = false } # matches glutin
 
 image = { version = "0.25.1", default-features = false, features = ["rayon"] } # on upgrade review audit.toml
+zune-jpeg = { version = "0.5.17", optional = true }
 ico = { version = "0.5.0", default-features = false, optional = true }
 fast_image_resize = { version = "6.0", default-features = false, features = ["rayon", "std"], optional = true }
 byteorder = { version = "1.5", default-features = false }

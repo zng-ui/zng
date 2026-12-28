@@ -3,6 +3,7 @@
 use image::{error::*, *};
 use zng_task::channel::IpcReadBlocking;
 use zng_task::channel::{IpcBytesMut, IpcBytesMutCast};
+use zng_unit::PxSize;
 
 use crate::image_cache::decode::ContainerFormat;
 
@@ -98,9 +99,11 @@ macro_rules! dynamic_map(
 );
 
 impl IpcDynamicImage {
-    pub fn decode(buf: &mut IpcReadBlocking, format: ContainerFormat, entry: usize) -> image::ImageResult<Self> {
+    pub fn decode(buf: &mut IpcReadBlocking, format: ContainerFormat, entry: usize, downscale: Option<PxSize>) -> image::ImageResult<Self> {
         let format = match format {
             ContainerFormat::Image(f) => match f {
+                #[cfg(feature = "image_jpeg")]
+                ImageFormat::Jpeg => return Self::decode_jpeg(buf, entry, downscale),
                 #[cfg(feature = "image_ico")]
                 ImageFormat::Ico => return Self::decode_ico(buf, entry),
                 #[cfg(feature = "image_tiff")]
@@ -128,6 +131,95 @@ impl IpcDynamicImage {
         decoder.read_image(&mut buf[..])?;
 
         Self::from_decoded(buf, color_type, w, h)
+    }
+
+    #[cfg(feature = "image_jpeg")]
+    fn decode_jpeg(buf: &mut IpcReadBlocking, entry: usize, downscale: Option<PxSize>) -> image::ImageResult<Self> {
+        use zune_jpeg::JpegScale;
+
+        debug_assert_eq!(entry, 0);
+        let _ = entry;
+
+        let mut decoder = zune_jpeg::JpegDecoder::new(buf);
+        decoder
+            .decode_headers()
+            .map_err(|e| image::ImageError::Decoding(image::error::DecodingError::new(image::ImageFormat::Jpeg.into(), e)))?;
+        let (full_w, full_h) = decoder.dimensions().unwrap();
+
+        use zune_jpeg::zune_core::colorspace::ColorSpace as ZuneColorSpace;
+        let color_type = {
+            // code based on image crate jpeg decoder
+            let orig = decoder.input_colorspace().unwrap();
+            let supported = match orig {
+                ZuneColorSpace::RGB | ZuneColorSpace::RGBA | ZuneColorSpace::Luma | ZuneColorSpace::LumaA => orig,
+                _ => ZuneColorSpace::RGB,
+            };
+            match supported {
+                ZuneColorSpace::RGB => ColorType::Rgb8,
+                ZuneColorSpace::RGBA => ColorType::Rgba8,
+                ZuneColorSpace::Luma => ColorType::L8,
+                ZuneColorSpace::LumaA => ColorType::La8,
+                _ => unreachable!(),
+            }
+        };
+
+        let scale = downscale.and_then(|s| {
+            fn nearest_scale(original: u32, resize: u32) -> Option<JpegScale> {
+                use JpegScale::*;
+
+                const RATIOS: &[(u64, u64, JpegScale)] = &[
+                    (1, 8, Eighth),
+                    (1, 4, Quarter),
+                    (3, 8, ThreeEighths),
+                    (1, 2, Half),
+                    (5, 8, FiveEighths),
+                    (3, 4, ThreeQuarters),
+                    (7, 8, SevenEighths),
+                ];
+
+                let orig = original as u64;
+                let target = resize as u64;
+
+                for &(num, den, scale) in RATIOS {
+                    if orig * num / den >= target {
+                        return Some(scale);
+                    }
+                }
+                None
+            }
+            fn min_scale(a: Option<JpegScale>, b: Option<JpegScale>) -> Option<JpegScale> {
+                match (a, b) {
+                    (Some(a), Some(b)) if (a.numerator(), a.denominator()) <= (b.numerator(), b.denominator()) => Some(a),
+                    _ => None,
+                }
+            }
+
+            let a = nearest_scale(full_w as u32, s.width.0 as u32);
+            let b = nearest_scale(full_h as u32, s.height.0 as u32);
+            min_scale(a, b)
+        });
+        if let Some(s) = scale {
+            let len = decoder.scaled_output_buffer_size(s).unwrap();
+
+            let (scaled_w, scaled_h) = decoder.scaled_dimensions(s).unwrap();
+
+            let mut buf = Self::alloc_buf(len as u64)?;
+            decoder
+                .decode_scaled_into(s, &mut buf)
+                .map_err(|e| image::ImageError::Decoding(image::error::DecodingError::new(image::ImageFormat::Jpeg.into(), e)))?;
+
+            Self::from_decoded(buf, color_type, scaled_w as _, scaled_h as _)
+        } else {
+            let len = decoder.output_buffer_size().unwrap();
+
+            let mut buf = Self::alloc_buf(len as u64)?;
+
+            decoder
+                .decode_into(&mut buf)
+                .map_err(|e| image::ImageError::Decoding(image::error::DecodingError::new(image::ImageFormat::Jpeg.into(), e)))?;
+
+            Self::from_decoded(buf, color_type, full_w as _, full_h as _)
+        }
     }
 
     #[cfg(any(feature = "image_ico", feature = "image_cur"))]

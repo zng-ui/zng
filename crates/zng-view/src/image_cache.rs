@@ -760,7 +760,7 @@ impl ImageCache {
                             if let Err(e) = data.seek(SeekFrom::Start(0)) {
                                 return error!("{e}");
                             }
-                            match Self::decode_image(&mut data, fmt, entry_index) {
+                            match Self::decode_image(&mut data, fmt, entry_index, downscale) {
                                 Ok(img) => match Self::convert_decoded(
                                     img,
                                     mask,
