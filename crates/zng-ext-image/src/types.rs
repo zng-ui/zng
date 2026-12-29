@@ -345,6 +345,23 @@ impl ImageEntry {
         });
     }
 
+    /// All images in the container, flattened.
+    ///
+    /// The values are a tuple of each entry and the length of descendants entries that follow it.
+    ///
+    /// The returned variable will update every time any entry descendant var updates.
+    pub fn self_and_descendants(&self) -> Var<Vec<(ImageEntry, usize)>> {
+        let primary = self.clone();
+        self.flat_entries().map(move |entries| {
+            let mut out = Vec::with_capacity(entries.len() + 1);
+            out.push((primary.clone(), entries.len()));
+            for (entry, len) in entries {
+                out.push((entry.get(), *len));
+            }
+            out
+        })
+    }
+
     /// Kind of image entry this image is in the source container.
     pub fn entry_kind(&self) -> ImageEntryKind {
         match &self.data.meta.parent {
@@ -1379,6 +1396,17 @@ impl ImageSource {
         }
     }
 }
+impl ImageSource {
+    /// An [`ImageSource::Image`] that indicates loading.
+    pub fn new_loading() -> Self {
+        ImageSource::Image(zng_var::const_var(ImageEntry::new_loading()))
+    }
+
+    /// An [`ImageSource::Image`] that indicates an error.
+    pub fn new_error(error: Txt) -> Self {
+        ImageSource::Image(zng_var::const_var(ImageEntry::new_error(error)))
+    }
+}
 
 impl PartialEq for ImageSource {
     fn eq(&self, other: &Self) -> bool {
@@ -1468,6 +1496,9 @@ impl_from_and_into_var! {
 impl_from_and_into_var! {
     fn from(image: ImageVar) -> ImageSource {
         ImageSource::Image(image)
+    }
+    fn from(image: ImageEntry) -> ImageSource {
+        ImageSource::Image(zng_var::const_var(image))
     }
     fn from(path: PathBuf) -> ImageSource {
         ImageSource::Read(path)

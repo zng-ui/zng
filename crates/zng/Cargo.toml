@@ -276,6 +276,9 @@ material_icons_usage_recorder = ["zng-wgt-material-icons?/usage_recorder"]
 # See `"material_icons_usage_recorder"` for how to set the file.
 material_icons_subset = ["zng-wgt-material-icons?/embedded_subset"]
 
+# Compile with Windows system stock icons loader.
+windows_icons = ["dep:zng-wgt-windows-icons"]
+
 # Compile with var value type names for better error messages and diagnostics.
 var_type_names = ["zng-var/type_names", "zng-wgt-data?/var_type_names"]
 
@@ -581,6 +584,8 @@ zng-wgt-slider = { path = "../zng-wgt-slider", version = "0.16.1", optional = tr
 zng-wgt-wizard = { path = "../zng-wgt-wizard", version = "0.4.1", optional = true, default-features = false }
 
 zng-wgt-material-icons = { path = "../zng-wgt-material-icons", version = "0.18.1", default-features = false, optional = true }
+zng-wgt-windows-icons = { path = "../zng-wgt-windows-icons", version = "0.1.0", default-features = false, optional = true }
+
 zng-ext-single-instance = { path = "../zng-ext-single-instance", version = "0.18.1", optional = true, default-features = false }
 
 zng-ext-setup = { path = "../zng-ext-setup", version = "0.4.1", default-features = false, optional = true }

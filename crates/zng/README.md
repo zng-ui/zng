@@ -60,7 +60,7 @@ The example above installs `cargo-zng` and uses it to generate a new './my-app' 
 <!--do doc --readme features-->
 ## Cargo Features
 
-This crate provides 101 feature flags, 1 enabled by default.
+This crate provides 102 feature flags, 1 enabled by default.
 
 #### `"dev"`
 Defaults recommended for the dev profile (debug builds).
@@ -241,6 +241,9 @@ Or `"res/optimization-profiles/zng-wgt-material-icons.rec.subset"` by default
 Use recorded usage profile to subset icon fonts on build for embedding.
 
 See `"material_icons_usage_recorder"` for how to set the file.
+
+#### `"windows_icons"`
+Compile with Windows system stock icons loader.
 
 #### `"var_type_names"`
 Compile with var value type names for better error messages and diagnostics.

@@ -4,6 +4,13 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+* Add conversion from `ImageEntry` to `ImageSource`.
+* Add `ImageEntry::self_and_descendants`.
+* Add `ImageSource::{new_loading, new_error}` helpers for async image sources.
+* Add Windows stock icons provider.
+    - Added `zng-wgt-windows-icons` crate.
+    - Added `zng::icon::windows` module.
+    - Added `"windows_icons"` Cargo feature on the main crate.
 * Implement scaled decoding for JPEG with downscale target size.
 * Fix `SETUP::install_save` and `uninstall_load` error when targeting elevated path.
 * Add `SETUP::{install_elevates, uninstall_elevates}` hints for UI indicators.

@@ -121,6 +121,7 @@ or for custom properties that deeply integrate with a widget.
 - `zng-wgt-progress`
 - `zng-wgt-slider`
 - `zng-wgt-material-icons`
+- `zng-wgt-windows-icons`
 - `zng-wgt-webrender-debug`
 - `zng-wgt-wizard`
 
