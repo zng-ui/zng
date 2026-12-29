@@ -4,6 +4,8 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+* Add conversion from `ImageEntry` to `ImageSource`.
+* Add `ImageEntry::self_and_descendants`.
 * Add `ImageSource::{new_loading, new_error}` helpers for async image sources.
 * Add Windows stock icons provider.
     - Added `zng-wgt-windows-icons` crate.

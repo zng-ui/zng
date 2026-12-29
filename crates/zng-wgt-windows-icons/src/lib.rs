@@ -120,7 +120,7 @@ fn read_impl(id: i32) -> io::Result<ImageSource> {
     use windows::Win32::Graphics::Gdi::{
         BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDIBits, GetObjectW,
     };
-    use windows::Win32::UI::Controls::{IImageList2, ILD_TRANSPARENT};
+    use windows::Win32::UI::Controls::{IImageList2, ILD_PRESERVEALPHA, ILD_TRANSPARENT};
     use windows::Win32::UI::Shell::{
         SHGSI_SYSICONINDEX, SHGetImageList, SHGetStockIconInfo, SHIL_EXTRALARGE, SHIL_JUMBO, SHIL_LARGE, SHIL_SMALL, SHSTOCKICONID,
         SHSTOCKICONINFO,
@@ -188,7 +188,7 @@ fn read_impl(id: i32) -> io::Result<ImageSource> {
             let list: IImageList2 = unsafe { SHGetImageList(size as i32)? };
 
             // SAFETY: valid call
-            let hicon = unsafe { list.GetIcon(info.iSysImageIndex, ILD_TRANSPARENT.0)? };
+            let hicon = unsafe { list.GetIcon(info.iSysImageIndex, ILD_TRANSPARENT.0 | ILD_PRESERVEALPHA.0)? };
             if hicon.is_invalid() {
                 continue;
             }
@@ -237,6 +237,10 @@ fn read_impl(id: i32) -> io::Result<ImageSource> {
         }
         let _guard = BitmapGuard(icon_info);
 
+        if icon_info.hbmColor.is_invalid() {
+            return Err(windows::core::Error::from_win32());
+        }
+
         let mut bmp = BITMAP::default();
         // SAFETY: valid read, correct size
         if unsafe {
@@ -269,6 +273,10 @@ fn read_impl(id: i32) -> io::Result<ImageSource> {
 
         // SAFETY: valid call, device context is cleanup before any return
         let hdc = unsafe { CreateCompatibleDC(None) };
+        if hdc.is_invalid() {
+            return Err(windows::core::Error::from_win32());
+        }
+
         // SAFETY: valid call, correct reference to bgra buffer
         let scanlines = unsafe {
             GetDIBits(
@@ -284,7 +292,7 @@ fn read_impl(id: i32) -> io::Result<ImageSource> {
         // SAFETY: valid device context
         let _ = unsafe { DeleteDC(hdc) };
 
-        if scanlines == 0 {
+        if scanlines != height as i32 {
             return Err(windows::core::Error::from_win32());
         }
 

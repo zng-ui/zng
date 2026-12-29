@@ -258,15 +258,15 @@ fn icon_btn(name: &'static str, icon: UiNode, expand: impl Fn() -> UiNode + Send
 fn expand_windows_icon(name: &'static str, full_name: Txt, ico: ImageVar) -> UiNode {
     expand_icon(
         name,
-        ico.flat_map(|i| i.flat_entries())
-            .present_list_from_iter(wgt_fn!(|(entry, _): (VarEq<ImageEntry>, _)| {
+        ico.flat_map(|i| i.self_and_descendants())
+            .present_list_from_iter(wgt_fn!(|(entry, _): (ImageEntry, _)| {
                 Stack! {
                     direction = StackDirection::top_to_bottom();
                     spacing = 3;
                     children = ui_vec![
-                        size_label(entry.map(|e| formatx!("{}x{}", e.size().width.0, e.size().height.0))),
+                        size_label(formatx!("{}x{}", entry.size().width.0, entry.size().height.0)),
                         Image! {
-                            source = entry.0;
+                            source = entry;
 
                             background_color = light_dark(colors::WHITE.with_alpha(85.pct()), colors::BLACK.with_alpha(85.pct()));
                             corner_radius = 4;
@@ -384,7 +384,7 @@ fn title(title: Txt) -> UiNode {
     }
 }
 
-fn size_label(size: impl IntoVar<Txt>) -> UiNode {
+fn size_label(size: Txt) -> UiNode {
     Text! {
         txt = size;
         font_size = 10;
