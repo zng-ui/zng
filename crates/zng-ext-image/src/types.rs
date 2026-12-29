@@ -1379,6 +1379,17 @@ impl ImageSource {
         }
     }
 }
+impl ImageSource {
+    /// An [`ImageSource::Image`] that indicates loading.
+    pub fn new_loading() -> Self {
+        ImageSource::Image(zng_var::const_var(ImageEntry::new_loading()))
+    }
+
+    /// An [`ImageSource::Image`] that indicates an error.
+    pub fn new_error(error: Txt) -> Self {
+        ImageSource::Image(zng_var::const_var(ImageEntry::new_error(error)))
+    }
+}
 
 impl PartialEq for ImageSource {
     fn eq(&self, other: &Self) -> bool {

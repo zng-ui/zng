@@ -24,7 +24,11 @@
 //!
 //! # Widget
 //!
-//! The [`Icon!`](struct@Icon) widget renders icons using an icon font, it allows setting the font and icon in a single value
+//! Any widget can be used for rendering icons, usually it is an [`Icon!`] or [`Image!`].
+//!
+//! ## Icon
+//!
+//! The [`Icon!`] widget renders icons using an icon font, it allows setting the font and icon in a single value
 //! and can auto size the font size, this makes it a better alternative to just using the `Text!` widget.
 //!
 //! ```
@@ -61,9 +65,20 @@
 //!
 //! The example above loads an icon font and display one of the icons selected using a ligature that matches `"address-book"`.
 //!
+//! # Image
+//!
+//! The [`Image!`] widget will automatically select the best alternate in multi size image containers like ICO. Icon
+//! providers can also manually generate an [`ImageSource::Entries`] source, this lets pixel icons adapt to multiple
+//! size contexts without distortion.
+//!
+//! [`ImageSource::Entries`]: crate::image::ImageSource::Entries
+//!
 //! # Full API
 //!
 //! See [`zng_wgt_text::icon`] for the full widget API.
+//!  
+//! [`Icon!`]: struct@Icon
+//! [`Image!`]: struct@crate::image::Image
 
 pub use zng_wgt::{CommandIconExt, ICONS, IconRequestArgs};
 pub use zng_wgt_text::icon::{GlyphIcon, GlyphSource, Icon, ico_color, ico_size};
@@ -136,4 +151,29 @@ pub mod material {
     pub use zng_wgt_material_icons::rounded;
     #[cfg(feature = "material_icons_sharp")]
     pub use zng_wgt_material_icons::sharp;
+}
+
+/// Windows native [stock icons].
+///
+/// An image source with multiple size entries is provided for each icon. The extension
+/// also registers [`ICONS`] handlers that provide the icons, see [`name_to_id`] for
+/// a list of icon names.
+///
+/// The icons are dynamically loaded from the system on demand, only available on Windows.
+/// The icon names table and loader is only compiled when the `"windows_icons"` crate feature.
+///
+/// ```toml
+/// zng = { version = "0.27.1", features = ["windows_icons"] }
+/// ```
+///
+/// You can select an specific icon using the `"windows-stock-icon/"` prefix, e.g.: `"windows-stock-icon/folder"`,
+/// if the prefix is not present the icon will resolve with fallback priority. See the [`name_to_id`] docs
+/// for a list of icons.
+///
+/// [stock icons]: https://learn.microsoft.com/en-us/windows/win32/api/shellapi/ne-shellapi-shstockiconid
+/// [`ICONS`]: struct@zng_wgt::ICONS
+/// [`name_to_id`]: windows::name_to_id
+#[cfg(feature = "windows_icons")]
+pub mod windows {
+    pub use zng_wgt_windows_icons::{NAMES, name_to_id, read, read_blocking};
 }

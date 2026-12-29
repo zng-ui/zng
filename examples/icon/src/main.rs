@@ -2,6 +2,8 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(windows)]
+use zng::image::{IMAGES, ImageEntry, ImageOptions, ImageVar};
 use zng::{
     access::ACCESS,
     clipboard,
@@ -44,62 +46,9 @@ fn main() {
 }
 
 fn icons() -> UiNode {
-    let selected_font = var("outlined");
+    let selected_set = var("outlined");
     let search = var(Txt::from_static(""));
-    fn select_font(key: &'static str) -> UiNode {
-        Toggle! {
-            child = Text!(key);
-            value::<&'static str> = key;
-        }
-    }
-    fn show_font(icons: Vec<(&'static str, GlyphIcon)>, font_mod: &'static str) -> UiNode {
-        let _scope = tracing::error_span!("show_font").entered();
-        let icons_len = icons.len();
-        Wrap! {
-            spacing = 5;
-            icon::ico_size = 48;
-            children_align = Align::CENTER;
-            children = {
-                let mut r = vec![];
-                icons
-                    .par_chunks(100)
-                    .map(|c| {
-                        Wrap! {
-                            // segment into multiple inlined lazy inited `Wrap!` for better performance.
-                            spacing = 5;
-                            children_align = Align::CENTER;
-                            lazy = {
-                                let len = c.len();
-                                LazyMode::lazy(wgt_fn!(|_| { wrap::lazy_size(len, 5, (80, 80)) }))
-                            };
-                            children = {
-                                let mut r = vec![];
-                                c.par_iter()
-                                    .map(|(name, ico)| icon_btn(name, ico.clone(), font_mod))
-                                    .collect_into_vec(&mut r);
-                                r
-                            };
-                        }
-                    })
-                    .collect_into_vec(&mut r);
-                r
-            };
-            zng::container::child_bottom = Wrap! {
-                layout::margin = 30;
-                layout::align = Align::CENTER;
-                children = ui_vec![
-                    Text!("{icons_len} results, "),
-                    Button! {
-                        style_fn = style_fn!(|_| zng::button::LinkStyle!());
-                        child = Text!("back to search");
-                        on_click = hn!(|_| {
-                            FOCUS.focus_widget("search", false);
-                        });
-                    },
-                ];
-            };
-        }
-    }
+
     Stack! {
         direction = StackDirection::top_to_bottom();
         padding = 5;
@@ -117,22 +66,41 @@ fn icons() -> UiNode {
             Stack! {
                 margin = (10, 0, 20, 0);
                 direction = StackDirection::left_to_right();
-                toggle::selector = toggle::Selector::single(selected_font.clone());
+                toggle::selector = toggle::Selector::single(selected_set.clone());
                 spacing = 5;
                 children = ui_vec![
-                    select_font("filled"),
-                    select_font("outlined"),
-                    select_font("rounded"),
-                    select_font("sharp"),
+                    select_set("filled"),
+                    select_set("outlined"),
+                    select_set("rounded"),
+                    select_set("sharp"),
+                    #[cfg(windows)]
+                    select_set("windows"),
                 ];
             },
             DataView!(
                 ::<(&'static str, Txt)>,
-                merge_var!(selected_font, search, |f, s| (*f, s.clone())),
+                merge_var!(selected_set, search, |f, s| (*f, s.clone())),
                 hn!(|a| {
-                    if let Some((f, s)) = a.get_new() {
-                        let s: Txt = s;
-                        let mut icons: Vec<_> = match f {
+                    if let Some((set, search)) = a.get_new() {
+                        let search: Txt = search;
+
+                        #[cfg(windows)]
+                        if set == "windows" {
+                            let icons = if !search.is_empty() {
+                                let s = search.to_lowercase();
+                               icon::windows::NAMES.iter().filter(|(k, _)| k.contains(&s)).copied().collect()
+                            } else {
+                                icon::windows::NAMES.to_vec()
+                            };
+                            if icons.is_empty() {
+                                a.set_view(no_match(&search))
+                            } else {
+                                a.set_view(show_windows(icons));
+                            }
+                            return;
+                        }
+
+                        let mut icons: Vec<_> = match set {
                             "filled" => icon::material::filled::all().collect(),
                             "outlined" => icon::material::outlined::all().collect(),
                             "rounded" => icon::material::rounded::all().collect(),
@@ -140,24 +108,21 @@ fn icons() -> UiNode {
                             _ => unreachable!(),
                         };
                         icons.sort_by_key(|(k, _)| *k);
-                        if let Some(len) = s.strip_prefix("-len") {
+                        if let Some(len) = search.strip_prefix("-len") {
                             let len: usize = len.trim().parse().unwrap_or(0);
                             icons.retain(|f| {
                                 f.0.len() >= len
                             });
-                        } else if !s.is_empty() {
-                            let s = s.to_lowercase();
+                        } else if !search.is_empty() {
+                            let s = search.to_lowercase();
                             icons.retain(|f| {
                                 f.0.contains(&s)
                             });
                         }
                         if icons.is_empty() {
-                            a.set_view(Text! {
-                                txt = formatx!("no icons found for '{s}'");
-                                margin = (10, 0, 0, 0);
-                            })
+                            a.set_view(no_match(&search))
                         } else {
-                            a.set_view(show_font(icons, f));
+                            a.set_view(show_font(icons, set));
                         }
                     }
                 }),
@@ -165,8 +130,106 @@ fn icons() -> UiNode {
         ];
     }
 }
+fn select_set(key: &'static str) -> UiNode {
+    Toggle! {
+        child = Text!(key);
+        value::<&'static str> = key;
+    }
+}
+fn show_font(icons: Vec<(&'static str, GlyphIcon)>, font_mod: &'static str) -> UiNode {
+    show_set(icons, move |name, ico| font_icon_btn(name, ico.clone(), font_mod))
+}
+#[cfg(windows)]
+fn show_windows(icons: Vec<(&'static str, i32)>) -> UiNode {
+    show_set(icons, |name, img| windows_icon_btn(name, *img))
+}
+fn show_set<T: Send + Sync>(
+    icons: Vec<(&'static str, T)>,
+    icon_btn: impl Fn(&'static str, &T) -> UiNode + Send + Sync + 'static,
+) -> UiNode {
+    let _scope = tracing::error_span!("show_set").entered();
+    let icons_len = icons.len();
+    Wrap! {
+        spacing = 5;
+        children_align = Align::CENTER;
+        children = {
+            let mut r = vec![];
+            icons
+                .par_chunks(100)
+                .map(|c| {
+                    Wrap! {
+                        // segment into multiple inlined lazy inited `Wrap!` for better performance.
+                        spacing = 5;
+                        children_align = Align::CENTER;
+                        lazy = {
+                            let len = c.len();
+                            LazyMode::lazy(wgt_fn!(|_| { wrap::lazy_size(len, 5, (80, 80)) }))
+                        };
+                        children = {
+                            let mut r = vec![];
+                            c.par_iter().map(|(name, ico)| icon_btn(name, ico)).collect_into_vec(&mut r);
+                            r
+                        };
+                    }
+                })
+                .collect_into_vec(&mut r);
+            r
+        };
+        zng::container::child_bottom = Wrap! {
+            layout::margin = 30;
+            layout::align = Align::CENTER;
+            children = ui_vec![
+                Text!("{icons_len} results, "),
+                Button! {
+                    style_fn = style_fn!(|_| zng::button::LinkStyle!());
+                    child = Text!("back to search");
+                    on_click = hn!(|_| {
+                        FOCUS.focus_widget("search", false);
+                    });
+                },
+            ];
+        };
+    }
+}
+fn no_match(search: &str) -> UiNode {
+    Text! {
+        txt = formatx!("no icons found for '{search}'");
+        margin = (10, 0, 0, 0);
+    }
+}
 
-fn icon_btn(name: &'static str, ico: icon::GlyphIcon, font_mod: &'static str) -> UiNode {
+fn font_icon_btn(name: &'static str, ico: icon::GlyphIcon, font_mod: &'static str) -> UiNode {
+    icon_btn(
+        name,
+        Icon! {
+            ico = ico.clone();
+            ico_size = 48;
+        },
+        move || expanded_font_icon(name, formatx!("material/{font_mod}/{name}"), ico.clone(), font_mod),
+    )
+}
+#[cfg(windows)]
+fn windows_icon_btn(name: &'static str, ico: i32) -> UiNode {
+    let ico = IMAGES.image_task(
+        async move {
+            match icon::windows::read(ico).await {
+                Ok(s) => s,
+                Err(e) => ImageSource::new_error(e.to_txt()),
+            }
+        },
+        ImageOptions::none(),
+        None,
+    );
+    icon_btn(
+        name,
+        Image! {
+            source = ico.clone();
+            layout::size = 48;
+        },
+        move || expand_windows_icon(name, formatx!("windows/stock/{name}"), ico.clone()),
+    )
+}
+fn icon_btn(name: &'static str, icon: UiNode, expand: impl Fn() -> UiNode + Send + 'static) -> UiNode {
     Button! {
         padding = 2;
         layout::size = (80, 80);
@@ -175,9 +238,7 @@ fn icon_btn(name: &'static str, ico: icon::GlyphIcon, font_mod: &'static str) ->
             spacing = 2;
             children_align = Align::CENTER;
             children = ui_vec![
-                Icon! {
-                    ico = ico.clone();
-                },
+                icon,
                 Text! {
                     txt = name;
                     txt_align = Align::CENTER;
@@ -188,12 +249,66 @@ fn icon_btn(name: &'static str, ico: icon::GlyphIcon, font_mod: &'static str) ->
             ];
         };
         on_click = hn!(|_| {
-            LAYERS.insert(LayerIndex::TOP_MOST, expanded_icon(name, ico.clone(), font_mod));
+            LAYERS.insert(LayerIndex::TOP_MOST, expand());
         });
     }
 }
 
-fn expanded_icon(name: &'static str, ico: icon::GlyphIcon, font_mod: &'static str) -> UiNode {
+#[cfg(windows)]
+fn expand_windows_icon(name: &'static str, full_name: Txt, ico: ImageVar) -> UiNode {
+    expand_icon(
+        name,
+        ico.flat_map(|i| i.flat_entries())
+            .present_list_from_iter(wgt_fn!(|(entry, _): (VarEq<ImageEntry>, _)| {
+                Stack! {
+                    direction = StackDirection::top_to_bottom();
+                    spacing = 3;
+                    children = ui_vec![
+                        size_label(entry.map(|e| formatx!("{}x{}", e.size().width.0, e.size().height.0))),
+                        Image! {
+                            source = entry.0;
+
+                            background_color = light_dark(colors::WHITE.with_alpha(85.pct()), colors::BLACK.with_alpha(85.pct()));
+                            corner_radius = 4;
+                            padding = 2;
+                        }
+                    ];
+                }
+            })),
+        formatx!("ICONS.req(\"{full_name}\")"),
+        formatx!("windows::get"),
+        formatx!("icon::windows::name_to_id(\"{name}\")"),
+    )
+}
+fn expanded_font_icon(name: &'static str, full_name: Txt, ico: icon::GlyphIcon, font_mod: &'static str) -> UiNode {
+    expand_icon(
+        name,
+        [64, 48, 32, 24, 16]
+            .into_iter()
+            .map(clmv!(ico, |size| {
+                Stack! {
+                    direction = StackDirection::top_to_bottom();
+                    spacing = 3;
+                    children = ui_vec![
+                        size_label(formatx!("{size}")),
+                        Icon! {
+                            ico = ico.clone();
+                            ico_size = size;
+
+                            background_color = light_dark(colors::WHITE.with_alpha(85.pct()), colors::BLACK.with_alpha(85.pct()));
+                            corner_radius = 4;
+                            padding = 2;
+                        }
+                    ];
+                }
+            }))
+            .into_node(),
+        formatx!("ICONS.req(\"{full_name}\")"),
+        formatx!("{font_mod}::req"),
+        formatx!("icon::{font_mod}::req(\"{name}\")"),
+    )
+}
+fn expand_icon(name: &'static str, ico_sizes_items: UiNode, icons_req_line: Txt, direct_get_header: Txt, direct_get_line: Txt) -> UiNode {
     let opacity = var(0.fct());
     opacity.ease(1.fct(), 200.ms(), easing::linear).perm();
     Container! {
@@ -233,26 +348,10 @@ fn expanded_icon(name: &'static str, ico: icon::GlyphIcon, font_mod: &'static st
                                 direction = StackDirection::left_to_right();
                                 spacing = 5;
                                 children_align = Align::TOP_LEFT;
-                                children = [64, 48, 32, 24, 16].into_iter().map(clmv!(ico, |size| {
-                                    Stack! {
-                                        direction = StackDirection::top_to_bottom();
-                                        spacing = 3;
-                                        children = ui_vec![
-                                            size_label(formatx!("{size}")),
-                                            Icon! {
-                                                ico = ico.clone();
-                                                ico_size = size;
-
-                                                background_color = light_dark(colors::WHITE.with_alpha(85.pct()), colors::BLACK.with_alpha(85.pct()));
-                                                corner_radius = 4;
-                                                padding = 2;
-                                            }
-                                        ];
-                                    }
-                                }));
+                                children = ico_sizes_items;
                             },
-                            code_copy("ICONS.req".into(), formatx!("ICONS.req(\"material/{font_mod}/{name}\")")),
-                            code_copy(formatx!("{font_mod}::req"), formatx!("icon::{font_mod}::req(\"{name}\")")),
+                            code_copy("ICONS.req".into(), icons_req_line),
+                            code_copy(direct_get_header, direct_get_line),
                         ];
                     },
                     Button! {
@@ -285,11 +384,12 @@ fn title(title: Txt) -> UiNode {
     }
 }
 
-fn size_label(size: Txt) -> UiNode {
+fn size_label(size: impl IntoVar<Txt>) -> UiNode {
     Text! {
         txt = size;
         font_size = 10;
         txt_align = Align::CENTER;
+        padding = (0, 20, 0, 0); // clear close button in small width
     }
 }
 
@@ -308,7 +408,7 @@ fn code_copy(label: Txt, code: Txt) -> UiNode {
         mouse::cursor = mouse::CursorIcon::Pointer;
         widget::enabled = enabled.clone();
 
-        tooltip = Tip!(Text!("copy {code}"));
+        tooltip = Tip!(Text!("copy: {code}"));
         tip::disabled_tooltip = Tip!(Text!(copy_status.clone()));
 
         on_click = async_hn!(enabled, code, copy_status, |_| {
