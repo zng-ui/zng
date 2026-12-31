@@ -4,6 +4,8 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+* Implement support for modify/repair on Windows setup.
+    - Added `RegisterUninstallerConfig::{modify_installer, modify_args}`.
 * Add `Wizard::begin_cmd_icon`.
 * Add conversion from `ImageEntry` to `ImageSource`.
 * Add `ImageEntry::self_and_descendants`.

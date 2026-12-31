@@ -43,13 +43,23 @@ pub struct RegisterUninstallerConfig {
     ///
     /// Must be an absolute path.
     pub uninstaller: PathBuf,
-    /// Arguments for the uninstaller that can show a GUI.
+    /// Arguments for the `uninstaller` that can show a GUI.
     pub args: Vec<Txt>,
-    /// Arguments for the uninstaller to run without showing any GUI.
+    /// Arguments for the `uninstaller` to run without showing any GUI.
     ///
     /// Note that this replaces `args` when running in silent mode. Any common args
     /// between GUI and silent must be duplicated here.
     pub silent_args: Vec<Txt>,
+
+    /// Modify/repair installer executable.
+    ///
+    /// This is an optional GUI that instructs the user on how to modify or repair the installation,
+    /// it does not need to be the entire installer, can be something that downloads the installer.
+    ///
+    /// Must be an absolute path.
+    pub modify_installer: Option<PathBuf>,
+    /// Arguments for the `modify_installer` executable.
+    pub modify_args: Vec<Txt>,
 
     /// App display name.
     ///
@@ -98,6 +108,8 @@ impl RegisterUninstallerConfig {
             uninstaller,
             args,
             silent_args,
+            modify_installer: None,
+            modify_args: vec![],
             install_location,
             app_id: Txt::default(),
             app: Txt::default(),
@@ -132,6 +144,7 @@ pub struct PrepareInstallData {
     app_id: Txt,
     uninstall: String,
     quiet_uninstall: String,
+    modify_install: Option<String>,
 
     display_name: Txt,
     display_version: Txt,
@@ -201,7 +214,12 @@ impl super::SetupTask for RegisterUninstaller {
             }
         }
 
-        let uninstaller = format!("{}", escape_arg(&path_utf8(d.uninstaller)?));
+        let uninstaller = escape_arg(&path_utf8(d.uninstaller)?).into_owned();
+
+        let modify_installer = match d.modify_installer {
+            Some(p) => Some(escape_arg(&path_utf8(p)?).into_owned()),
+            None => None,
+        };
 
         let display_name = if d.app.is_empty() { zng_env::about().app.clone() } else { d.app };
         let display_version = if d.version.is_empty() {
@@ -227,6 +245,7 @@ impl super::SetupTask for RegisterUninstaller {
             app_id,
             uninstall: cmd(uninstaller.clone(), d.args),
             quiet_uninstall: cmd(uninstaller, d.silent_args),
+            modify_install: modify_installer.map(|p| cmd(p, d.modify_args)),
             display_name,
             display_version,
             icon,
@@ -256,8 +275,12 @@ impl super::SetupTask for RegisterUninstaller {
                 key.set_u32("EstimatedSize", d.estimated_size)?;
             }
 
-            // modify/repair not supported
-            key.set_u32("NoModify", 1)?;
+            match &d.modify_install {
+                Some(c) => key.set_string("ModifyPath", c)?,
+                None => key.set_u32("NoModify", 1)?,
+            }
+
+            // legacy, not present in Windows 10/11 UI, modify also repairs
             key.set_u32("NoRepair", 1)?;
 
             Ok(())
