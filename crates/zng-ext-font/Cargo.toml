@@ -1,6 +1,6 @@
 [package]
 name = "zng-ext-font"
-version = "0.19.1"
+version = "0.19.2"
 authors = ["The Zng Project Developers"]
 edition = "2024"
 license = "Apache-2.0 OR MIT"
@@ -44,7 +44,7 @@ zng-var = { path = "../zng-var", version = "0.18.0", default-features = false }
 zng-task = { path = "../zng-task", version = "0.18.1", default-features = false }
 zng-layout = { path = "../zng-layout", version = "0.16.0", default-features = false }
 zng-color = { path = "../zng-color", version = "0.18.1", default-features = false }
-zng-ext-image = { path = "../zng-ext-image", version = "0.17.1", default-features = false }
+zng-ext-image = { path = "../zng-ext-image", version = "0.17.2", default-features = false }
 
 serde = { version = "1.0", default-features = false }
 unicase = { version = "2.7", default-features = false }
