@@ -299,9 +299,11 @@ command! {
     /// This command represents the transition from config pages to a progress page.
     /// The progress page is expected to automatically swap to a results page on completion.
     ///
-    /// The [`begin_cmd_name`] can be used to change the command display name.
+    /// The [`begin_cmd_name`] can be used to change the command display name. The [`begin_cmd_icon`]
+    /// can be used to change the command icon.
     ///
     /// [`begin_cmd_name`]: fn@begin_cmd_name
+    /// [`begin_cmd_icon`]: fn@begin_cmd_icon
     pub static BEGIN_CMD {
         l10n!: true,
         name: "Begin",
@@ -354,6 +356,19 @@ pub fn begin_cmd_name(child: impl IntoUiNode, name: impl IntoVar<Txt>) -> UiNode
         if let UiNodeOp::Init = op {
             let begin_name = BEGIN_CMD.scoped(WIDGET.id()).name();
             let h = name.set_bind(&begin_name);
+            WIDGET.push_var_handle(h);
+        }
+    })
+}
+
+/// Set the icon for the [`BEGIN_CMD`] scoped on this widget.
+#[property(CONTEXT, widget_impl(Wizard))]
+pub fn begin_cmd_icon(child: impl IntoUiNode, icon: impl IntoVar<WidgetFn<()>>) -> UiNode {
+    let icon = icon.into_var();
+    match_node(child, move |_, op| {
+        if let UiNodeOp::Init = op {
+            let begin_icon = BEGIN_CMD.scoped(WIDGET.id()).icon();
+            let h = icon.set_bind(&begin_icon);
             WIDGET.push_var_handle(h);
         }
     })

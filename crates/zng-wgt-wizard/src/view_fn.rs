@@ -462,8 +462,11 @@ pub fn default_page_footer_next(wizard_id: WidgetId) -> UiNode {
 }
 /// Default [`BEGIN_CMD`] button.
 pub fn default_page_footer_begin(wizard_id: WidgetId) -> UiNode {
+    let cmd = BEGIN_CMD.scoped(wizard_id);
     Button! {
-        cmd = BEGIN_CMD.scoped(wizard_id);
+        child_start = cmd.icon().present_data(());
+        child_spacing = 4;
+        cmd;
         tab_index = TabIndex::FIRST;
         style_fn = style_fn!(|_| zng_wgt_button::PrimaryStyle!());
     }
