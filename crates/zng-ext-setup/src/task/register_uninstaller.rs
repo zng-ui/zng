@@ -137,7 +137,7 @@ impl RegisterUninstallerConfig {
 #[doc(hidden)]
 #[derive(Debug, PartialEq, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PrepareInstallData {
-    update: Option<InstallData>,
+    update: Option<RegisterUninstallerInstallData>,
 
     all_users: bool,
 
@@ -155,11 +155,22 @@ pub struct PrepareInstallData {
     estimated_size: u32,
 }
 
-#[doc(hidden)]
+/// Uninstall data for [`RegisterUninstaller`].
+#[non_exhaustive]
 #[derive(Debug, PartialEq, Clone, serde::Serialize, serde::Deserialize)]
-pub struct InstallData {
-    all_users: bool,
-    app_id: Txt,
+pub struct RegisterUninstallerInstallData {
+    /// The resolved [`all_users`].
+    ///
+    /// [`all_users`]: RegisterUninstallerConfig::all_users
+    pub all_users: bool,
+    /// The resolved [`app_id`].
+    ///
+    /// [`app_id`]: RegisterUninstallerConfig::app_id
+    pub app_id: Txt,
+    /// The resolved [`version`].
+    ///
+    /// [`version`]: RegisterUninstallerConfig::version
+    pub version: Txt,
 }
 
 impl super::SetupTask for RegisterUninstaller {
@@ -167,7 +178,7 @@ impl super::SetupTask for RegisterUninstaller {
 
     type PrepareInstall = PrepareInstallData;
 
-    type Install = InstallData;
+    type Install = RegisterUninstallerInstallData;
 
     fn task_type_id() -> super::TaskTypeId {
         "zng-setup/RegisterUninstaller".into()
@@ -303,9 +314,10 @@ impl super::SetupTask for RegisterUninstaller {
             }
         }
 
-        let data = InstallData {
+        let data = RegisterUninstallerInstallData {
             all_users: args.data.all_users,
             app_id: args.data.app_id.clone(),
+            version: args.data.display_version.clone(),
         };
         if let Err(e) = zng_task::wait(move || register(&args.data)).await {
             errors.push(Arc::new(e));

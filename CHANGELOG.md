@@ -4,6 +4,7 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+* Add `SETUP.uninstall_load_version` to help tracking when an install is an update/repair. 
 * Implement support for modify/repair on Windows setup.
     - Added `RegisterUninstallerConfig::{modify_installer, modify_args}`.
 * Add `Wizard::begin_cmd_icon`.

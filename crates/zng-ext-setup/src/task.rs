@@ -24,7 +24,7 @@ pub use create_shortcut::{CreateShortcut, CreateShortcutConfig};
 
 mod register_uninstaller;
 #[cfg(windows)]
-pub use register_uninstaller::{RegisterUninstaller, RegisterUninstallerConfig};
+pub use register_uninstaller::{RegisterUninstaller, RegisterUninstallerConfig, RegisterUninstallerInstallData};
 
 mod copy_current_exe;
 pub use copy_current_exe::{CopyCurrentExe, CopyCurrentExeConfig};
