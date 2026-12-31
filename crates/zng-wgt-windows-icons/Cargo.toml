@@ -36,10 +36,3 @@ features = [
 
 [package.metadata.docs.rs]
 all-features = true
-
-[package.metadata.zng-do]
-# this file is generated on build, docs.rs does not give write access to target/doc.
-rustdoc-args = [
-    "--html-in-header",
-    "target/doc/zng-material-icons-extensions.html",
-]
